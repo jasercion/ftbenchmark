@@ -348,6 +348,7 @@ fn printUsage() !void {
         \\  fermi_benchmark -s binned_likelihood,bex_fermi --dry-run
         \\
     , .{});
+    try stdout.interface.flush();
 }
 
 /// Helper to match subtest names case-insensitively and treating '_' and '-' interchangeably
@@ -769,8 +770,8 @@ test "command building all subtests" {
         allocator.free(commands);
     }
 
-    // 9 commands from binned_likelihood + 7 commands from bex_fermi = 16
-    try std.testing.expectEqual(@as(usize, 16), commands.len);
+    // 9 commands from binned_likelihood + 8 commands from bex_fermi = 17
+    try std.testing.expectEqual(@as(usize, 17), commands.len);
 }
 
 test "command building binned_likelihood only" {
@@ -800,7 +801,7 @@ test "command building bex_fermi only" {
         allocator.free(commands);
     }
 
-    try std.testing.expectEqual(@as(usize, 7), commands.len);
+    try std.testing.expectEqual(@as(usize, 8), commands.len);
 }
 
 test "subtest name matching" {

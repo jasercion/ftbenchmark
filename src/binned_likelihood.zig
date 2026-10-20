@@ -40,18 +40,18 @@ pub fn appendCommands(
             \\  tmin=INDEF tmax=INDEF \
             \\  emin={d:.0} emax={d:.0} zmax={d:.0} \
             \\  evclass={} evtype={}
-            , .{
-                config.events_list,
-                config.filtered_file,
-                config.ra,
-                config.dec,
-                config.radius,
-                config.emin,
-                config.emax,
-                config.zmax,
-                config.evclass,
-                config.evtype,
-            }),
+        , .{
+            config.events_list,
+            config.filtered_file,
+            config.ra,
+            config.dec,
+            config.radius,
+            config.emin,
+            config.emax,
+            config.zmax,
+            config.evclass,
+            config.evtype,
+        }),
     });
 
     // 3. gtmktime - Apply GTI filter
@@ -63,11 +63,11 @@ pub fn appendCommands(
             \\  roicut=no \
             \\  evfile={s} \
             \\  outfile={s}
-            , .{
-                spacecraft_path,
-                config.filtered_file,
-                config.gti_file,
-            }),
+        , .{
+            spacecraft_path,
+            config.filtered_file,
+            config.gti_file,
+        }),
     });
 
     // 4. gtbin CMAP - Create 2D counts map
@@ -79,17 +79,17 @@ pub fn appendCommands(
             \\  nxpix={} nypix={} binsz={d:.2} \
             \\  coordsys={s} xref={d:.4} yref={d:.4} \
             \\  axisrot=0 proj={s}
-            , .{
-                config.gti_file,
-                config.cmap_file,
-                config.nxpix,
-                config.nypix,
-                config.binsz,
-                config.coordsys,
-                config.ra,
-                config.dec,
-                config.proj,
-            }),
+        , .{
+            config.gti_file,
+            config.cmap_file,
+            config.nxpix,
+            config.nypix,
+            config.binsz,
+            config.coordsys,
+            config.ra,
+            config.dec,
+            config.proj,
+        }),
     });
 
     // 5. gtbin CCUBE - Create 3D counts cube
@@ -102,20 +102,20 @@ pub fn appendCommands(
             \\  coordsys={s} xref={d:.4} yref={d:.4} \
             \\  axisrot=0 proj={s} \
             \\  ebinalg=LOG emin={d:.0} emax={d:.0} enumbins={}
-            , .{
-                config.gti_file,
-                config.ccube_file,
-                config.nxpix,
-                config.nypix,
-                config.binsz,
-                config.coordsys,
-                config.ra,
-                config.dec,
-                config.proj,
-                config.emin,
-                config.emax,
-                config.ebins,
-            }),
+        , .{
+            config.gti_file,
+            config.ccube_file,
+            config.nxpix,
+            config.nypix,
+            config.binsz,
+            config.coordsys,
+            config.ra,
+            config.dec,
+            config.proj,
+            config.emin,
+            config.emax,
+            config.ebins,
+        }),
     });
 
     // 6. gtltcube - Compute livetime cube
@@ -126,14 +126,14 @@ pub fn appendCommands(
             \\  evfile={s} scfile={s} \
             \\  outfile={s} \
             \\  dcostheta={d:.3} binsz={d:.1}
-            , .{
-                config.zmax,
-                config.gti_file,
-                spacecraft_path,
-                config.ltcube_file,
-                config.dcostheta,
-                config.pixelsize,
-            }),
+        , .{
+            config.zmax,
+            config.gti_file,
+            spacecraft_path,
+            config.ltcube_file,
+            config.dcostheta,
+            config.pixelsize,
+        }),
     });
 
     // 7. gtexpcube2 - Compute all-sky exposure map
@@ -146,22 +146,22 @@ pub fn appendCommands(
             \\  coordsys={s} xref={d:.4} yref={d:.4} \
             \\  axisrot=0 proj={s} \
             \\  emin={d:.0} emax={d:.0} enumbins={}
-            , .{
-                config.ltcube_file,
-                config.expcube_file,
-                config.irfs,
-                config.exp_evttype,
-                config.exp_nxpix,
-                config.exp_nypix,
-                config.binsz,
-                config.coordsys,
-                config.ra,
-                config.dec,
-                config.proj,
-                config.emin,
-                config.emax,
-                config.ebins,
-            }),
+        , .{
+            config.ltcube_file,
+            config.expcube_file,
+            config.irfs,
+            config.exp_evttype,
+            config.exp_nxpix,
+            config.exp_nypix,
+            config.binsz,
+            config.coordsys,
+            config.ra,
+            config.dec,
+            config.proj,
+            config.emin,
+            config.emax,
+            config.ebins,
+        }),
     });
 
     // 8. gtsrcmaps - Compute source maps
@@ -174,13 +174,13 @@ pub fn appendCommands(
             \\  bexpmap={s} \
             \\  outfile={s} \
             \\  irfs=CALDB
-            , .{
-                config.ltcube_file,
-                config.ccube_file,
-                inputmodel_path,
-                config.expcube_file,
-                config.srcmaps_file,
-            }),
+        , .{
+            config.ltcube_file,
+            config.ccube_file,
+            inputmodel_path,
+            config.expcube_file,
+            config.srcmaps_file,
+        }),
     });
 
     // 9. gtlike - Perform likelihood fit
@@ -196,12 +196,12 @@ pub fn appendCommands(
             \\  sfile={s} \
             \\  irfs=CALDB \
             \\  optimizer=NEWMINUIT
-            , .{
-                config.srcmaps_file,
-                config.expcube_file,
-                config.ltcube_file,
-                inputmodel_path,
-                config.output_model,
-            }),
+        , .{
+            config.srcmaps_file,
+            config.expcube_file,
+            config.ltcube_file,
+            inputmodel_path,
+            config.output_model,
+        }),
     });
 }

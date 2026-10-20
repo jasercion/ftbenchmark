@@ -118,17 +118,17 @@ pub fn appendBexCommands(
             \\  tmin=0 tmax=0 \
             \\  emin={d:.0} emax={d:.0} zmax=180 \
             \\  evclass={} evtype={}
-            , .{
-                bex.ft1_list,
-                bex.eventfile_raw,
-                bex.ra,
-                bex.dec,
-                bex.roi,
-                bex.emin,
-                bex.emax,
-                bex.evclass,
-                bex.evtype,
-            }),
+        , .{
+            bex.ft1_list,
+            bex.eventfile_raw,
+            bex.ra,
+            bex.dec,
+            bex.roi,
+            bex.emin,
+            bex.emax,
+            bex.evclass,
+            bex.evtype,
+        }),
     });
 
     // Optional annulus selection with fselect
@@ -138,16 +138,16 @@ pub fn appendBexCommands(
             .command = try fmt.allocPrint(allocator,
                 \\fselect infile={s} outfile={s} \
                 \\  expr="circle({d:.4},{d:.4},{d:.1},RA,DEC) && !circle({d:.4},{d:.4},{d:.1},RA,DEC)"
-                , .{
-                    bex.eventfile_raw,
-                    bex.eventfile_filtered,
-                    bex.ra,
-                    bex.dec,
-                    bex.roi,
-                    bex.ra,
-                    bex.dec,
-                    bex.roi_inner,
-                }),
+            , .{
+                bex.eventfile_raw,
+                bex.eventfile_filtered,
+                bex.ra,
+                bex.dec,
+                bex.roi,
+                bex.ra,
+                bex.dec,
+                bex.roi_inner,
+            }),
         });
         break :blk bex.eventfile_filtered;
     } else bex.eventfile_raw;
@@ -162,20 +162,20 @@ pub fn appendBexCommands(
             \\  tmin={d:.1} tmax={d:.1} \
             \\  emin={d:.0} emax={d:.0} zmax={d:.0} \
             \\  evclass={} evtype={}
-            , .{
-                selected_ft1,
-                bex.eventfile_cut,
-                bex.ra,
-                bex.dec,
-                bex.roi,
-                bex.tmin,
-                bex.tmax,
-                bex.emin,
-                bex.emax,
-                bex.zenith_limit,
-                bex.evclass,
-                bex.evtype,
-            }),
+        , .{
+            selected_ft1,
+            bex.eventfile_cut,
+            bex.ra,
+            bex.dec,
+            bex.roi,
+            bex.tmin,
+            bex.tmax,
+            bex.emin,
+            bex.emax,
+            bex.zenith_limit,
+            bex.evclass,
+            bex.evtype,
+        }),
     });
 
     // 4. gtmktime - Apply GTI, rock angle, zenith, sun, and boresight filters
@@ -187,23 +187,23 @@ pub fn appendBexCommands(
             \\  roicut=n \
             \\  evfile={s} \
             \\  outfile={s}
-            , .{
-                spacecraft_path,
-                bex.rock,
-                bex.ra,
-                bex.dec,
-                bex.roi,
-                bex.zenith_limit,
-                bex.ra,
-                bex.dec,
-                bex.sun_minimum,
-                bex.roi,
-                bex.ra,
-                bex.dec,
-                bex.bore,
-                bex.eventfile_cut,
-                bex.eventfile_gti,
-            }),
+        , .{
+            spacecraft_path,
+            bex.rock,
+            bex.ra,
+            bex.dec,
+            bex.roi,
+            bex.zenith_limit,
+            bex.ra,
+            bex.dec,
+            bex.sun_minimum,
+            bex.roi,
+            bex.ra,
+            bex.dec,
+            bex.bore,
+            bex.eventfile_cut,
+            bex.eventfile_gti,
+        }),
     });
 
     // 5. Probability photometry steps (diffuse response & source probabilities)
@@ -215,12 +215,12 @@ pub fn appendBexCommands(
                     \\gtdiffrsp chatter=2 \
                     \\  evfile={s} scfile={s} \
                     \\  srcmdl={s} irfs={s}
-                    , .{
-                        bex.eventfile_gti,
-                        spacecraft_path,
-                        inputmodel_path,
-                        bex.irfs,
-                    }),
+                , .{
+                    bex.eventfile_gti,
+                    spacecraft_path,
+                    inputmodel_path,
+                    bex.irfs,
+                }),
             });
         }
 
@@ -230,13 +230,13 @@ pub fn appendBexCommands(
                 \\gtsrcprob chatter=2 \
                 \\  evfile={s} outfile={s} \
                 \\  scfile={s} srcmdl={s} irfs={s}
-                , .{
-                    bex.eventfile_gti,
-                    bex.eventfile_prob,
-                    spacecraft_path,
-                    inputmodel_path,
-                    bex.irfs,
-                }),
+            , .{
+                bex.eventfile_gti,
+                bex.eventfile_prob,
+                spacecraft_path,
+                inputmodel_path,
+                bex.irfs,
+            }),
         });
     }
 
@@ -247,14 +247,14 @@ pub fn appendBexCommands(
             \\gtbin chatter=2 algorithm=LC \
             \\  evfile={s} outfile={s} scfile={s} \
             \\  tbinalg=LIN tstart={d:.1} tstop={d:.1} dtime={d:.1}
-            , .{
-                bex.eventfile_gti,
-                bex.lc_file,
-                spacecraft_path,
-                bex.tmin,
-                bex.tmax,
-                bex.bin_size,
-            }),
+        , .{
+            bex.eventfile_gti,
+            bex.lc_file,
+            spacecraft_path,
+            bex.tmin,
+            bex.tmax,
+            bex.bin_size,
+        }),
     });
 
     // 7. gtexposure - Calculate exposure for light curve bins
@@ -265,13 +265,13 @@ pub fn appendBexCommands(
                 \\gtexposure chatter=2 \
                 \\  infile={s} scfile={s} \
                 \\  irfs={s} srcmdl={s} target={s}
-                , .{
-                    bex.lc_file,
-                    spacecraft_path,
-                    bex.irfs,
-                    inputmodel_path,
-                    bex.target_name,
-                }),
+            , .{
+                bex.lc_file,
+                spacecraft_path,
+                bex.irfs,
+                inputmodel_path,
+                bex.target_name,
+            }),
         });
     } else {
         try commands.append(.{
@@ -280,12 +280,12 @@ pub fn appendBexCommands(
                 \\gtexposure chatter=2 \
                 \\  infile={s} scfile={s} \
                 \\  irfs={s} srcmdl=none specin={d:.2}
-                , .{
-                    bex.lc_file,
-                    spacecraft_path,
-                    bex.irfs,
-                    bex.spectral_index,
-                }),
+            , .{
+                bex.lc_file,
+                spacecraft_path,
+                bex.irfs,
+                bex.spectral_index,
+            }),
         });
     }
 
@@ -297,13 +297,13 @@ pub fn appendBexCommands(
                 \\gtbary chatter=2 \
                 \\  evfile={s} outfile={s} scfile={s} \
                 \\  ra={d:.4} dec={d:.4} tcorrect=BARY
-                , .{
-                    bex.lc_file,
-                    bex.lc_bary_file,
-                    spacecraft_path,
-                    bex.ra,
-                    bex.dec,
-                }),
+            , .{
+                bex.lc_file,
+                bex.lc_bary_file,
+                spacecraft_path,
+                bex.ra,
+                bex.dec,
+            }),
         });
     }
 }
@@ -320,7 +320,7 @@ test "bex appendCommands" {
     }
 
     try appendCommands(allocator, &commands, config);
-    try std.testing.expect(commands.items.len == 7);
+    try std.testing.expect(commands.items.len == 8);
 }
 
 test "bex custom config with annulus and diffuse" {
@@ -342,5 +342,5 @@ test "bex custom config with annulus and diffuse" {
     };
 
     try appendBexCommands(allocator, &commands, config, custom);
-    try std.testing.expect(commands.items.len == 9);
+    try std.testing.expect(commands.items.len == 10);
 }
