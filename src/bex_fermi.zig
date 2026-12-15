@@ -1,8 +1,18 @@
 const std = @import("std");
 const benchmark = @import("fermitools_benchmark.zig");
+const report = @import("report.zig");
 
 const mem = std.mem;
 const fmt = std.fmt;
+
+pub fn generateReport(
+    allocator: mem.Allocator,
+    io: std.Io,
+    output_dir: []const u8,
+    steps: []const report.StepStat,
+) !void {
+    try report.generateTestReport(allocator, io, output_dir, "bex_fermi", "BEX FERMI", steps);
+}
 
 /// Configuration options specific to BEX Fermi aperture photometry & probability analysis.
 pub const BexConfig = struct {

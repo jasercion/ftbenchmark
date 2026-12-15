@@ -9,11 +9,13 @@ const process = std.process;
 const mem = std.mem;
 const fmt = std.fmt;
 const http = std.http;
+const report = @import("report.zig");
 
 pub const Subtest = struct {
     name: []const u8,
     description: []const u8,
     appendCommands: *const fn (allocator: mem.Allocator, commands: *std.array_list.Managed(CommandDef), config: Config) anyerror!void,
+    generateReport: *const fn (allocator: mem.Allocator, io: std.Io, output_dir: []const u8, steps: []const report.StepStat) anyerror!void,
 };
 
 pub const available_subtests = [_]Subtest{
@@ -21,11 +23,13 @@ pub const available_subtests = [_]Subtest{
         .name = "binned_likelihood",
         .description = "Fermi LAT Binned Likelihood Tutorial",
         .appendCommands = @import("binned_likelihood.zig").appendCommands,
+        .generateReport = @import("binned_likelihood.zig").generateReport,
     },
     .{
         .name = "bex_fermi",
         .description = "Fermi LAT BEX Aperture Photometry & Probability Analysis",
         .appendCommands = @import("bex_fermi.zig").appendCommands,
+        .generateReport = @import("bex_fermi.zig").generateReport,
     },
 };
 
@@ -36,6 +40,7 @@ var app_environ_map: *const process.Environ.Map = undefined;
 const CommandResult = struct {
     name: []const u8,
     command: []const u8,
+    subtest: []const u8 = "",
     exit_code: u8,
     duration_ns: i128,
     stdout_size: usize,
@@ -214,10 +219,11 @@ pub fn main(init: process.Init) !void {
             try stdout.interface.print("  Command: {s}\n", .{cmd.command});
         }
 
-        const result = if (dry_run)
+        var result = if (dry_run)
             createDryRunResult(cmd.name, cmd.command)
         else
             executeCommand(allocator, cmd.name, cmd.command);
+        result.subtest = cmd.subtest;
 
         try results.append(result);
 
@@ -239,6 +245,7 @@ pub fn main(init: process.Init) !void {
 
     // Write results to file
     try writeResults(allocator, output_file, results.items, total_duration_ns, config);
+    generateReports(allocator, output_file, results.items);
 
     try stdout.interface.print(
         \\
@@ -330,6 +337,7 @@ pub fn isSubtestSelected(name: []const u8, selected: []const []const u8) bool {
 pub const CommandDef = struct {
     name: []const u8,
     command: []const u8,
+    subtest: []const u8 = "",
 };
 
 /// Build analysis commands based on registered subtest modules and user selection.
@@ -348,7 +356,9 @@ pub fn buildCommands(allocator: mem.Allocator, config: Config, selected_subtests
 
     for (available_subtests) |subtest| {
         if (isSubtestSelected(subtest.name, selected_subtests)) {
+            const first_command = commands.items.len;
             try subtest.appendCommands(allocator, &commands, config);
+            for (commands.items[first_command..]) |*command| command.subtest = subtest.name;
         }
     }
 
@@ -679,6 +689,65 @@ fn writeResults(
     try writer.interface.flush();
 }
 
+fn generateReports(allocator: mem.Allocator, output_file: []const u8, results: []const CommandResult) void {
+    const output_dir = report.outputDirFor(allocator, output_file) catch |err| {
+        warnReportError("output directory", err);
+        return;
+    };
+    defer allocator.free(output_dir);
+
+    var reports = std.array_list.Managed(report.TestReport).init(allocator);
+    defer {
+        for (reports.items) |test_report| allocator.free(test_report.steps);
+        reports.deinit();
+    }
+
+    for (available_subtests) |subtest| {
+        var step_count: usize = 0;
+        for (results) |result| {
+            if (mem.eql(u8, result.subtest, subtest.name)) step_count += 1;
+        }
+        if (step_count == 0) continue;
+
+        const steps = allocator.alloc(report.StepStat, step_count) catch |err| {
+            warnReportError(subtest.name, err);
+            continue;
+        };
+        var index: usize = 0;
+        for (results) |result| {
+            if (!mem.eql(u8, result.subtest, subtest.name)) continue;
+            steps[index] = .{
+                .name = result.name,
+                .duration_ns = result.duration_ns,
+                .peak_rss_kb = result.peak_rss_kb,
+                .success = result.success,
+            };
+            index += 1;
+        }
+
+        subtest.generateReport(allocator, app_io, output_dir, steps) catch |err| warnReportError(subtest.name, err);
+        reports.append(.{
+            .name = subtest.name,
+            .title = subtest.description,
+            .steps = steps,
+        }) catch |err| {
+            allocator.free(steps);
+            warnReportError("comparison report", err);
+        };
+    }
+
+    report.generateComparisonReport(allocator, app_io, output_dir, reports.items) catch |err| {
+        warnReportError("comparison report", err);
+    };
+}
+
+fn warnReportError(context: []const u8, err: anyerror) void {
+    var buffer: [512]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(app_io, &buffer);
+    stderr.interface.print("Warning: report generation failed for {s}: {s}\n", .{ context, @errorName(err) }) catch {};
+    stderr.interface.flush() catch {};
+}
+
 /// Count successful commands
 fn countSuccessful(results: []const CommandResult) usize {
     var count: usize = 0;
@@ -702,6 +771,8 @@ test "command building all subtests" {
 
     // 9 commands from binned_likelihood + 8 commands from bex_fermi = 17
     try std.testing.expectEqual(@as(usize, 17), commands.len);
+    for (commands[0..9]) |command| try std.testing.expectEqualStrings("binned_likelihood", command.subtest);
+    for (commands[9..]) |command| try std.testing.expectEqualStrings("bex_fermi", command.subtest);
 }
 
 test "command building binned_likelihood only" {
@@ -767,4 +838,8 @@ test "config getDataPath" {
     const path2 = try config2.getDataPath(allocator, "test.fits");
     defer allocator.free(path2);
     try std.testing.expectEqualStrings("/data/fermi/test.fits", path2);
+}
+
+test {
+    _ = report;
 }
