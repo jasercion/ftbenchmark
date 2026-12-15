@@ -103,6 +103,18 @@ pub fn appendBinnedLikelihoodCommands(
             \\  emin={d:.0} emax={d:.0} zmax={d:.0} \
             \\  evclass={} evtype={}
         , .{
+            config.events_list,
+            config.filtered_file,
+            config.ra,
+            config.dec,
+            config.radius,
+            config.emin,
+            config.emax,
+            config.zmax,
+            config.evclass,
+            config.evtype,
+        }),
+        , .{
             binned.events_list,
             binned.filtered_file,
             binned.ra,
@@ -125,6 +137,11 @@ pub fn appendBinnedLikelihoodCommands(
             \\  roicut=no \
             \\  evfile={s} \
             \\  outfile={s}
+        , .{
+            spacecraft_path,
+            config.filtered_file,
+            config.gti_file,
+        }),
         , .{
             spacecraft_path,
             binned.filtered_file,

@@ -295,6 +295,7 @@ fn printUsage() !void {
         \\  fermi_benchmark -s binned_likelihood,bex_fermi --dry-run
         \\
     , .{});
+    try stdout.interface.flush();
 }
 
 /// Helper to match subtest names case-insensitively and treating '_' and '-' interchangeably
