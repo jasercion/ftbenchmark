@@ -1,4 +1,4 @@
-// src/fermi_binned_likelihood_benchmark.zig
+// src/fermitools_benchmark.zig
 // Zig program to run Fermi LAT Binned Likelihood Tutorial commands with benchmarking
 // Tutorial: https://fermi.gsfc.nasa.gov/ssc/data/analysis/scitools/binned_likelihood_tutorial.html
 
@@ -9,6 +9,25 @@ const process = std.process;
 const mem = std.mem;
 const fmt = std.fmt;
 const http = std.http;
+
+pub const Subtest = struct {
+    name: []const u8,
+    description: []const u8,
+    appendCommands: *const fn (allocator: mem.Allocator, commands: *std.array_list.Managed(CommandDef), config: Config) anyerror!void,
+};
+
+pub const available_subtests = [_]Subtest{
+    .{
+        .name = "binned_likelihood",
+        .description = "Fermi LAT Binned Likelihood Tutorial",
+        .appendCommands = @import("binned_likelihood.zig").appendCommands,
+    },
+    .{
+        .name = "bex_fermi",
+        .description = "Fermi LAT BEX Aperture Photometry & Probability Analysis",
+        .appendCommands = @import("bex_fermi.zig").appendCommands,
+    },
+};
 
 var app_io: std.Io = undefined;
 var app_environ_map: *const process.Environ.Map = undefined;
@@ -26,53 +45,10 @@ const CommandResult = struct {
     error_message: ?[]const u8,
 };
 
-/// Configuration for the binned likelihood analysis
-const Config = struct {
+/// Configuration for benchmark execution
+pub const Config = struct {
     // Data input path (directory containing input files)
     data_path: []const u8 = ".",
-
-    // Data file names
-    data_url: []const u8 = "https://fermi.gsfc.nasa.gov/ssc/data/analysis/scitools/data/BinnedLikelihood/",
-    spacecraft_file: []const u8 = "L181126210218F4F0ED2738_SC00.fits",
-    events_list: []const u8 = "binned_events.txt",
-    filtered_file: []const u8 = "3C279_binned_filtered.fits",
-    gti_file: []const u8 = "3C279_binned_gti.fits",
-    cmap_file: []const u8 = "3C279_binned_cmap.fits",
-    ccube_file: []const u8 = "3C279_binned_ccube.fits",
-    ltcube_file: []const u8 = "3C279_binned_ltcube.fits",
-    expcube_file: []const u8 = "3C279_binned_allsky_expcube.fits",
-    srcmaps_file: []const u8 = "3C279_binned_srcmaps.fits",
-    input_model: []const u8 = "3C279_input_model.xml",
-    output_model: []const u8 = "3C279_binned_output.xml",
-    catalog_file: []const u8 = "gll_psc_v32.xml",
-
-    // Analysis parameters
-    ra: f64 = 193.98,
-    dec: f64 = -5.82,
-    radius: f64 = 15.0,
-    emin: f64 = 100.0,
-    emax: f64 = 500000.0,
-    zmax: f64 = 90.0,
-    evclass: u32 = 128,
-    evtype: u32 = 3,
-    irfs: []const u8 = "P8R3_SOURCE_V3",
-
-    // Binning parameters
-    nxpix: u32 = 150,
-    nypix: u32 = 150,
-    binsz: f64 = 0.2,
-    ebins: u32 = 37,
-    coordsys: []const u8 = "CEL",
-    proj: []const u8 = "AIT",
-
-    // Livetime cube parameters
-    dcostheta: f64 = 0.025,
-    pixelsize: f64 = 1.0,
-
-    // Exposure map parameters (all-sky)
-    exp_nxpix: u32 = 1800,
-    exp_nypix: u32 = 900,
-    exp_evttype: []const u8 = "INDEF",
 
     /// Get the full path to a file in the data directory
     pub fn getDataPath(self: Config, allocator: mem.Allocator, filename: []const u8) ![]const u8 {
@@ -103,6 +79,8 @@ pub fn main(init: process.Init) !void {
     var dry_run = false;
     var verbose = false;
     var data_path: []const u8 = ".";
+    var selected_subtests = std.array_list.Managed([]const u8).init(allocator);
+    defer selected_subtests.deinit();
 
     var i: usize = 1;
     while (i < args.items.len) : (i += 1) {
@@ -116,12 +94,45 @@ pub fn main(init: process.Init) !void {
             if (i < args.items.len) {
                 data_path = args.items[i];
             }
+        } else if (mem.eql(u8, args.items[i], "--subtest") or
+            mem.eql(u8, args.items[i], "--subtests") or
+            mem.eql(u8, args.items[i], "-s") or
+            mem.eql(u8, args.items[i], "--test") or
+            mem.eql(u8, args.items[i], "--tests") or
+            mem.eql(u8, args.items[i], "-t") or
+            mem.eql(u8, args.items[i], "--suite") or
+            mem.eql(u8, args.items[i], "--suites"))
+        {
+            i += 1;
+            if (i < args.items.len) {
+                var iterator = mem.tokenizeScalar(u8, args.items[i], ',');
+                while (iterator.next()) |sub_item| {
+                    const trimmed = mem.trim(u8, sub_item, " \t\r\n");
+                    if (trimmed.len > 0) {
+                        try selected_subtests.append(trimmed);
+                    }
+                }
+            }
         } else if (mem.eql(u8, args.items[i], "--dry-run")) {
             dry_run = true;
         } else if (mem.eql(u8, args.items[i], "--verbose") or mem.eql(u8, args.items[i], "-v")) {
             verbose = true;
         } else if (mem.eql(u8, args.items[i], "--help") or mem.eql(u8, args.items[i], "-h")) {
             try printUsage();
+            return;
+        }
+    }
+
+    // Validate selected subtests
+    for (selected_subtests.items) |subtest_name| {
+        if (!isValidSubtestName(subtest_name)) {
+            var buffer: [4096]u8 = undefined;
+            var stderr = std.Io.File.stderr().writer(app_io, &buffer);
+            try stderr.interface.print("Error: Unknown subtest '{s}'. Available subtests:\n", .{subtest_name});
+            for (available_subtests) |avail| {
+                try stderr.interface.print("  - {s}: {s}\n", .{ avail.name, avail.description });
+            }
+            try stderr.interface.flush();
             return;
         }
     }
@@ -153,33 +164,40 @@ pub fn main(init: process.Init) !void {
 
     try stdout.interface.print(
         \\===============================================================
-        \\  Fermi LAT Binned Likelihood Tutorial - Benchmark Runner
+        \\  Fermi LAT Benchmark Runner
         \\===============================================================
         \\
         \\Configuration:
         \\  Data Path: {s}
-        \\  RA: {d:.2}, DEC: {d:.2}, Radius: {d:.1} deg
-        \\  Energy: {d:.0} - {d:.0} MeV
-        \\  IRFs: {s}
+        \\  Subtests:  
+    , .{config.data_path});
+    if (selected_subtests.items.len == 0) {
+        try stdout.interface.print("all (", .{});
+        for (available_subtests, 0..) |st, idx| {
+            if (idx > 0) try stdout.interface.print(", ", .{});
+            try stdout.interface.print("{s}", .{st.name});
+        }
+        try stdout.interface.print(")\n", .{});
+    } else {
+        for (selected_subtests.items, 0..) |st, idx| {
+            if (idx > 0) try stdout.interface.print(", ", .{});
+            try stdout.interface.print("{s}", .{st});
+        }
+        try stdout.interface.print("\n", .{});
+    }
+    try stdout.interface.print(
         \\  Output: {s}
         \\  Dry Run: {}
         \\
         \\
     , .{
-        config.data_path,
-        config.ra,
-        config.dec,
-        config.radius,
-        config.emin,
-        config.emax,
-        config.irfs,
         output_file,
         dry_run,
     });
     try stdout.interface.flush();
 
     // Build all commands
-    const commands = try buildCommands(allocator, config);
+    const commands = try buildCommands(allocator, config, selected_subtests.items);
     defer {
         for (commands) |cmd| {
             allocator.free(cmd.command);
@@ -248,16 +266,21 @@ fn printUsage() !void {
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(app_io, &buffer);
     try stdout.interface.print(
-        \\Fermi LAT Binned Likelihood Tutorial - Benchmark Runner
+        \\Fermi LAT Benchmark Runner
         \\
         \\Usage: fermi_benchmark [OPTIONS]
         \\
         \\Options:
-        \\  -d, --data-path <DIR> Directory containing input data files (default: current directory)
-        \\  -o, --output <FILE>   Output file for benchmark results (default: benchmark_results.txt)
-        \\  --dry-run             Print commands without executing them
-        \\  -v, --verbose         Show detailed command output
-        \\  -h, --help            Show this help message
+        \\  -d, --data-path <DIR>    Directory containing input data files (default: current directory)
+        \\  -o, --output <FILE>      Output file for benchmark results (default: benchmark_results.txt)
+        \\  -s, --subtest <NAMES>    Select subtest(s) to run (e.g. binned_likelihood, bex_fermi, or comma-separated; default: all)
+        \\  --dry-run                Print commands without executing them
+        \\  -v, --verbose            Show detailed command output
+        \\  -h, --help               Show this help message
+        \\
+        \\Available Subtests:
+        \\  binned_likelihood        Fermi LAT Binned Likelihood Tutorial
+        \\  bex_fermi                Fermi LAT BEX Aperture Photometry & Probability Analysis
         \\
         \\Requirements:
         \\  - Fermitools must be installed and configured
@@ -268,233 +291,66 @@ fn printUsage() !void {
         \\
         \\Example:
         \\  fermi_benchmark --data-path /path/to/fermi/data --output results.txt
-        \\  fermi_benchmark -d ~/fermi_data -v --dry-run
+        \\  fermi_benchmark -d ~/fermi_data -s binned_likelihood -v --dry-run
+        \\  fermi_benchmark -s binned_likelihood,bex_fermi --dry-run
         \\
     , .{});
+    try stdout.interface.flush();
+}
+
+/// Helper to match subtest names case-insensitively and treating '_' and '-' interchangeably
+pub fn matchSubtestName(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        const norm_a = if (ca == '-') '_' else std.ascii.toLower(ca);
+        const norm_b = if (cb == '-') '_' else std.ascii.toLower(cb);
+        if (norm_a != norm_b) return false;
+    }
+    return true;
+}
+
+/// Check if a subtest name is recognized among available subtests
+pub fn isValidSubtestName(name: []const u8) bool {
+    for (available_subtests) |avail| {
+        if (matchSubtestName(avail.name, name)) return true;
+    }
+    return false;
+}
+
+/// Check if a given subtest is selected by the user
+pub fn isSubtestSelected(name: []const u8, selected: []const []const u8) bool {
+    if (selected.len == 0) return true;
+    for (selected) |sel| {
+        if (matchSubtestName(name, sel)) return true;
+    }
+    return false;
 }
 
 /// Command definition for building shell commands
-const CommandDef = struct {
+pub const CommandDef = struct {
     name: []const u8,
     command: []const u8,
 };
 
-/// Build all analysis commands based on configuration
-fn buildCommands(allocator: mem.Allocator, config: Config) ![]CommandDef {
+/// Build analysis commands based on registered subtest modules and user selection.
+/// If `selected_subtests` is empty, all registered subtests are included.
+///
+/// Additional subtests can be added in `available_subtests` by exposing:
+/// `pub fn appendCommands(allocator: mem.Allocator, commands: *std.array_list.Managed(CommandDef), config: Config) !void`
+pub fn buildCommands(allocator: mem.Allocator, config: Config, selected_subtests: []const []const u8) ![]CommandDef {
     var commands = std.array_list.Managed(CommandDef).init(allocator);
-
-    // Get full paths for input files
-    const spacecraft_path = try config.getDataPath(allocator, config.spacecraft_file);
-    defer allocator.free(spacecraft_path);
-
-    const catalog_path = try config.getDataPath(allocator, config.catalog_file);
-    defer allocator.free(catalog_path);
-
-    const inputmodel_path = try config.getDataPath(allocator, config.input_model);
-    defer allocator.free(inputmodel_path);
-
-    // 1. Create events list file (if needed)
-    // Use the data path for finding photon files
-    if (mem.eql(u8, config.data_path, ".")) {
-        try commands.append(.{
-            .name = "Create events list",
-            .command = try fmt.allocPrint(allocator, "ls *_PH*.fits > {s}", .{config.events_list}),
-        });
-    } else {
-        try commands.append(.{
-            .name = "Create events list",
-            .command = try fmt.allocPrint(allocator, "ls {s}/*_PH*.fits > {s}", .{ config.data_path, config.events_list }),
-        });
+    errdefer {
+        for (commands.items) |cmd| {
+            allocator.free(cmd.command);
+        }
+        commands.deinit();
     }
 
-    // 2. gtselect - Filter events
-    try commands.append(.{
-        .name = "gtselect - Filter events",
-        .command = try fmt.allocPrint(allocator,
-            \\gtselect infile=@{s} outfile={s} \
-            \\  ra={d:.4} dec={d:.4} rad={d:.1} \
-            \\  tmin=INDEF tmax=INDEF \
-            \\  emin={d:.0} emax={d:.0} zmax={d:.0} \
-            \\  evclass={} evtype={}
-        , .{
-            config.events_list,
-            config.filtered_file,
-            config.ra,
-            config.dec,
-            config.radius,
-            config.emin,
-            config.emax,
-            config.zmax,
-            config.evclass,
-            config.evtype,
-        }),
-    });
-
-    // 3. gtmktime - Apply GTI filter
-    try commands.append(.{
-        .name = "gtmktime - Apply GTI filter",
-        .command = try fmt.allocPrint(allocator,
-            \\gtmktime scfile={s} \
-            \\  filter="(DATA_QUAL>0)&&(LAT_CONFIG==1)" \
-            \\  roicut=no \
-            \\  evfile={s} \
-            \\  outfile={s}
-        , .{
-            spacecraft_path,
-            config.filtered_file,
-            config.gti_file,
-        }),
-    });
-
-    // 4. gtbin CMAP - Create 2D counts map (sanity check)
-    try commands.append(.{
-        .name = "gtbin CMAP - Create counts map",
-        .command = try fmt.allocPrint(allocator,
-            \\gtbin algorithm=CMAP \
-            \\  evfile={s} outfile={s} scfile=NONE \
-            \\  nxpix={} nypix={} binsz={d:.2} \
-            \\  coordsys={s} xref={d:.4} yref={d:.4} \
-            \\  axisrot=0 proj={s}
-        , .{
-            config.gti_file,
-            config.cmap_file,
-            config.nxpix,
-            config.nypix,
-            config.binsz,
-            config.coordsys,
-            config.ra,
-            config.dec,
-            config.proj,
-        }),
-    });
-
-    // 5. gtbin CCUBE - Create 3D counts cube
-    try commands.append(.{
-        .name = "gtbin CCUBE - Create counts cube",
-        .command = try fmt.allocPrint(allocator,
-            \\gtbin algorithm=CCUBE \
-            \\  evfile={s} outfile={s} scfile=NONE \
-            \\  nxpix={} nypix={} binsz={d:.2} \
-            \\  coordsys={s} xref={d:.4} yref={d:.4} \
-            \\  axisrot=0 proj={s} \
-            \\  ebinalg=LOG emin={d:.0} emax={d:.0} enumbins={}
-        , .{
-            config.gti_file,
-            config.ccube_file,
-            config.nxpix,
-            config.nypix,
-            config.binsz,
-            config.coordsys,
-            config.ra,
-            config.dec,
-            config.proj,
-            config.emin,
-            config.emax,
-            config.ebins,
-        }),
-    });
-
-    // 6. make4FGLxml - Create source model (requires LATSourceModel package)
-    // try commands.append(.{
-    //     .name = "python scripts/make4FGLxml - Create source model",
-    //     .command = try fmt.allocPrint(allocator,
-    //         \\make4FGLxml {s} --event_file {s} \
-    //         \\  --output_name {s} \
-    //         \\  --free_radius 5.0 --norms_free_only True \
-    //         \\  --sigma_to_free 25 --variable_free True
-    //     , .{
-    //         catalog_path,
-    //         config.gti_file,
-    //         config.input_model,
-    //     }),
-    // });
-
-    // 7. gtltcube - Compute livetime cube
-    try commands.append(.{
-        .name = "gtltcube - Compute livetime cube",
-        .command = try fmt.allocPrint(allocator,
-            \\gtltcube zmax={d:.0} \
-            \\  evfile={s} scfile={s} \
-            \\  outfile={s} \
-            \\  dcostheta={d:.3} binsz={d:.1}
-        , .{
-            config.zmax,
-            config.gti_file,
-            spacecraft_path,
-            config.ltcube_file,
-            config.dcostheta,
-            config.pixelsize,
-        }),
-    });
-
-    // 8. gtexpcube2 - Compute all-sky exposure map
-    try commands.append(.{
-        .name = "gtexpcube2 - Compute exposure map",
-        .command = try fmt.allocPrint(allocator,
-            \\gtexpcube2 infile={s} cmap=none \
-            \\  outfile={s} irfs={s} evtype={s} \
-            \\  nxpix={} nypix={} binsz={d:.2} \
-            \\  coordsys={s} xref={d:.4} yref={d:.4} \
-            \\  axisrot=0 proj={s} \
-            \\  emin={d:.0} emax={d:.0} enumbins={}
-        , .{
-            config.ltcube_file,
-            config.expcube_file,
-            config.irfs,
-            config.exp_evttype,
-            config.exp_nxpix,
-            config.exp_nypix,
-            config.binsz,
-            config.coordsys,
-            config.ra,
-            config.dec,
-            config.proj,
-            config.emin,
-            config.emax,
-            config.ebins,
-        }),
-    });
-
-    // 9. gtsrcmaps - Compute source maps
-    try commands.append(.{
-        .name = "gtsrcmaps - Compute source maps",
-        .command = try fmt.allocPrint(allocator,
-            \\gtsrcmaps expcube={s} \
-            \\  cmap={s} \
-            \\  srcmdl={s} \
-            \\  bexpmap={s} \
-            \\  outfile={s} \
-            \\  irfs=CALDB
-        , .{
-            config.ltcube_file,
-            config.ccube_file,
-            inputmodel_path,
-            config.expcube_file,
-            config.srcmaps_file,
-        }),
-    });
-
-    // 10. gtlike - Perform likelihood fit
-    try commands.append(.{
-        .name = "gtlike - Perform likelihood fit",
-        .command = try fmt.allocPrint(allocator,
-            \\gtlike refit=no plot=no \
-            \\  statistic=BINNED \
-            \\  cmap={s} \
-            \\  bexpmap={s} \
-            \\  expcube={s} \
-            \\  srcmdl={s} \
-            \\  sfile={s} \
-            \\  irfs=CALDB \
-            \\  optimizer=NEWMINUIT
-        , .{
-            config.srcmaps_file,
-            config.expcube_file,
-            config.ltcube_file,
-            inputmodel_path,
-            config.output_model,
-        }),
-    });
+    for (available_subtests) |subtest| {
+        if (isSubtestSelected(subtest.name, selected_subtests)) {
+            try subtest.appendCommands(allocator, &commands, config);
+        }
+    }
 
     return commands.toOwnedSlice();
 }
@@ -589,7 +445,8 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
 
 /// Download missing data files function and http requester
 fn downloadMissingDataFiles(config: *Config, allocator: mem.Allocator) !void {
-    const data_files = [_][]const u8{ config.spacecraft_file, config.input_model, config.catalog_file };
+    const binned_config = @import("binned_likelihood.zig").BinnedLikelihoodConfig{};
+    const data_files = [_][]const u8{ binned_config.spacecraft_file, binned_config.input_model, binned_config.catalog_file };
 
     for (data_files) |filename| {
         const local_path = try config.getDataPath(allocator, filename);
@@ -608,9 +465,11 @@ fn downloadMissingDataFiles(config: *Config, allocator: mem.Allocator) !void {
         if (!file_exists) {
             std.debug.print("Downloading missing file: {s}\n", .{filename});
 
-            const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ config.data_url, filename });
+            const url = if (std.mem.eql(u8, filename, binned_config.catalog_file))
+                try std.fmt.allocPrint(allocator, "{s}{s}", .{ binned_config.catalog_url, filename })
+            else
+                try std.fmt.allocPrint(allocator, "{s}{s}", .{ binned_config.data_url, filename });
             defer allocator.free(url);
-
             try downloadFile(allocator, url, local_path);
 
             std.debug.print("Successfully downloaded: {s}\n", .{filename});
@@ -686,20 +545,11 @@ fn writeResults(
     // Write header
     try writer.interface.print(
         \\================================================================================
-        \\  FERMI LAT BINNED LIKELIHOOD TUTORIAL - BENCHMARK RESULTS
+        \\  FERMITOOLS BENCHMARK RESULTS
         \\================================================================================
-        \\
-        \\Tutorial: https://fermi.gsfc.nasa.gov/ssc/data/analysis/scitools/binned_likelihood_tutorial.html
         \\
         \\Configuration:
         \\  Data Path:   {s}
-        \\  RA, DEC:     {d:.4}, {d:.4}
-        \\  Radius:      {d:.1} degrees
-        \\  Energy:      {d:.0} - {d:.0} MeV
-        \\  IRFs:        {s}
-        \\  Event Class: {}
-        \\  Event Type:  {}
-        \\  Zenith Max:  {d:.0} degrees
         \\
         \\================================================================================
         \\  INDIVIDUAL COMMAND RESULTS
@@ -707,15 +557,6 @@ fn writeResults(
         \\
     , .{
         config.data_path,
-        config.ra,
-        config.dec,
-        config.radius,
-        config.emin,
-        config.emax,
-        config.irfs,
-        config.evclass,
-        config.evtype,
-        config.zmax,
     });
 
     // Write individual results
@@ -847,11 +688,11 @@ fn countSuccessful(results: []const CommandResult) usize {
     return count;
 }
 
-test "command building" {
+test "command building all subtests" {
     const allocator = std.testing.allocator;
     const config = Config{};
 
-    const commands = try buildCommands(allocator, config);
+    const commands = try buildCommands(allocator, config, &.{});
     defer {
         for (commands) |cmd| {
             allocator.free(cmd.command);
@@ -859,7 +700,57 @@ test "command building" {
         allocator.free(commands);
     }
 
-    try std.testing.expect(commands.len == 9);
+    // 9 commands from binned_likelihood + 8 commands from bex_fermi = 17
+    try std.testing.expectEqual(@as(usize, 17), commands.len);
+}
+
+test "command building binned_likelihood only" {
+    const allocator = std.testing.allocator;
+    const config = Config{};
+
+    const commands = try buildCommands(allocator, config, &.{"binned_likelihood"});
+    defer {
+        for (commands) |cmd| {
+            allocator.free(cmd.command);
+        }
+        allocator.free(commands);
+    }
+
+    try std.testing.expectEqual(@as(usize, 9), commands.len);
+}
+
+test "command building bex_fermi only" {
+    const allocator = std.testing.allocator;
+    const config = Config{};
+
+    const commands = try buildCommands(allocator, config, &.{"bex_fermi"});
+    defer {
+        for (commands) |cmd| {
+            allocator.free(cmd.command);
+        }
+        allocator.free(commands);
+    }
+
+    try std.testing.expectEqual(@as(usize, 8), commands.len);
+}
+
+test "subtest name matching" {
+    try std.testing.expect(matchSubtestName("binned_likelihood", "binned_likelihood"));
+    try std.testing.expect(matchSubtestName("binned_likelihood", "binned-likelihood"));
+    try std.testing.expect(matchSubtestName("binned_likelihood", "BINNED_LIKELIHOOD"));
+    try std.testing.expect(matchSubtestName("bex_fermi", "bex-fermi"));
+    try std.testing.expect(matchSubtestName("bex_fermi", "BEX_FERMI"));
+    try std.testing.expect(!matchSubtestName("binned_likelihood", "bex_fermi"));
+
+    try std.testing.expect(isValidSubtestName("binned_likelihood"));
+    try std.testing.expect(isValidSubtestName("bex_fermi"));
+    try std.testing.expect(!isValidSubtestName("unknown_subtest"));
+
+    try std.testing.expect(isSubtestSelected("binned_likelihood", &.{}));
+    try std.testing.expect(isSubtestSelected("binned_likelihood", &.{"binned_likelihood"}));
+    try std.testing.expect(isSubtestSelected("binned_likelihood", &.{"binned-likelihood"}));
+    try std.testing.expect(!isSubtestSelected("binned_likelihood", &.{"bex_fermi"}));
+    try std.testing.expect(isSubtestSelected("binned_likelihood", &.{ "bex_fermi", "binned_likelihood" }));
 }
 
 test "config getDataPath" {
