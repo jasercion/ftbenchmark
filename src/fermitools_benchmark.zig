@@ -45,54 +45,10 @@ const CommandResult = struct {
     error_message: ?[]const u8,
 };
 
-/// Configuration for the binned likelihood analysis
+/// Configuration for benchmark execution
 pub const Config = struct {
     // Data input path (directory containing input files)
     data_path: []const u8 = ".",
-
-    // Data file names
-    data_url: []const u8 = "https://fermi.gsfc.nasa.gov/ssc/data/analysis/scitools/data/BinnedLikelihood/",
-    catalog_url: []const u8 = "https://fermi.gsfc.nasa.gov/ssc/data/access/lat/14yr_catalog/",
-    spacecraft_file: []const u8 = "L181126210218F4F0ED2738_SC00.fits",
-    events_list: []const u8 = "binned_events.txt",
-    filtered_file: []const u8 = "3C279_binned_filtered.fits",
-    gti_file: []const u8 = "3C279_binned_gti.fits",
-    cmap_file: []const u8 = "3C279_binned_cmap.fits",
-    ccube_file: []const u8 = "3C279_binned_ccube.fits",
-    ltcube_file: []const u8 = "3C279_binned_ltcube.fits",
-    expcube_file: []const u8 = "3C279_binned_allsky_expcube.fits",
-    srcmaps_file: []const u8 = "3C279_binned_srcmaps.fits",
-    input_model: []const u8 = "3C279_input_model.xml",
-    output_model: []const u8 = "3C279_binned_output.xml",
-    catalog_file: []const u8 = "gll_psc_v32.xml",
-
-    // Analysis parameters
-    ra: f64 = 193.98,
-    dec: f64 = -5.82,
-    radius: f64 = 15.0,
-    emin: f64 = 100.0,
-    emax: f64 = 500000.0,
-    zmax: f64 = 90.0,
-    evclass: u32 = 128,
-    evtype: u32 = 3,
-    irfs: []const u8 = "P8R3_SOURCE_V3",
-
-    // Binning parameters
-    nxpix: u32 = 150,
-    nypix: u32 = 150,
-    binsz: f64 = 0.2,
-    ebins: u32 = 37,
-    coordsys: []const u8 = "CEL",
-    proj: []const u8 = "AIT",
-
-    // Livetime cube parameters
-    dcostheta: f64 = 0.025,
-    pixelsize: f64 = 1.0,
-
-    // Exposure map parameters (all-sky)
-    exp_nxpix: u32 = 1800,
-    exp_nypix: u32 = 900,
-    exp_evttype: []const u8 = "INDEF",
 
     /// Get the full path to a file in the data directory
     pub fn getDataPath(self: Config, allocator: mem.Allocator, filename: []const u8) ![]const u8 {
@@ -230,20 +186,11 @@ pub fn main(init: process.Init) !void {
         try stdout.interface.print("\n", .{});
     }
     try stdout.interface.print(
-        \\  RA: {d:.2}, DEC: {d:.2}, Radius: {d:.1} deg
-        \\  Energy: {d:.0} - {d:.0} MeV
-        \\  IRFs: {s}
         \\  Output: {s}
         \\  Dry Run: {}
         \\
         \\
     , .{
-        config.ra,
-        config.dec,
-        config.radius,
-        config.emin,
-        config.emax,
-        config.irfs,
         output_file,
         dry_run,
     });
@@ -497,7 +444,8 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
 
 /// Download missing data files function and http requester
 fn downloadMissingDataFiles(config: *Config, allocator: mem.Allocator) !void {
-    const data_files = [_][]const u8{ config.spacecraft_file, config.input_model, config.catalog_file };
+    const binned_config = @import("binned_likelihood.zig").BinnedLikelihoodConfig{};
+    const data_files = [_][]const u8{ binned_config.spacecraft_file, binned_config.input_model, binned_config.catalog_file };
 
     for (data_files) |filename| {
         const local_path = try config.getDataPath(allocator, filename);
@@ -516,10 +464,10 @@ fn downloadMissingDataFiles(config: *Config, allocator: mem.Allocator) !void {
         if (!file_exists) {
             std.debug.print("Downloading missing file: {s}\n", .{filename});
 
-            const url = if (std.mem.eql(u8, filename, config.catalog_file))
-                try std.fmt.allocPrint(allocator, "{s}{s}", .{ config.catalog_url, filename })
+            const url = if (std.mem.eql(u8, filename, binned_config.catalog_file))
+                try std.fmt.allocPrint(allocator, "{s}{s}", .{ binned_config.catalog_url, filename })
             else
-                try std.fmt.allocPrint(allocator, "{s}{s}", .{ config.data_url, filename });
+                try std.fmt.allocPrint(allocator, "{s}{s}", .{ binned_config.data_url, filename });
             defer allocator.free(url);
             try downloadFile(allocator, url, local_path);
 
@@ -596,20 +544,11 @@ fn writeResults(
     // Write header
     try writer.interface.print(
         \\================================================================================
-        \\  FERMI LAT BINNED LIKELIHOOD TUTORIAL - BENCHMARK RESULTS
+        \\  FERMITOOLS BENCHMARK RESULTS
         \\================================================================================
-        \\
-        \\Tutorial: https://fermi.gsfc.nasa.gov/ssc/data/analysis/scitools/binned_likelihood_tutorial.html
         \\
         \\Configuration:
         \\  Data Path:   {s}
-        \\  RA, DEC:     {d:.4}, {d:.4}
-        \\  Radius:      {d:.1} degrees
-        \\  Energy:      {d:.0} - {d:.0} MeV
-        \\  IRFs:        {s}
-        \\  Event Class: {}
-        \\  Event Type:  {}
-        \\  Zenith Max:  {d:.0} degrees
         \\
         \\================================================================================
         \\  INDIVIDUAL COMMAND RESULTS
@@ -617,15 +556,6 @@ fn writeResults(
         \\
     , .{
         config.data_path,
-        config.ra,
-        config.dec,
-        config.radius,
-        config.emin,
-        config.emax,
-        config.irfs,
-        config.evclass,
-        config.evtype,
-        config.zmax,
     });
 
     // Write individual results
@@ -769,8 +699,8 @@ test "command building all subtests" {
         allocator.free(commands);
     }
 
-    // 9 commands from binned_likelihood + 7 commands from bex_fermi = 16
-    try std.testing.expectEqual(@as(usize, 16), commands.len);
+    // 9 commands from binned_likelihood + 8 commands from bex_fermi = 17
+    try std.testing.expectEqual(@as(usize, 17), commands.len);
 }
 
 test "command building binned_likelihood only" {
@@ -800,7 +730,7 @@ test "command building bex_fermi only" {
         allocator.free(commands);
     }
 
-    try std.testing.expectEqual(@as(usize, 7), commands.len);
+    try std.testing.expectEqual(@as(usize, 8), commands.len);
 }
 
 test "subtest name matching" {
