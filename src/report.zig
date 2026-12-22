@@ -6,6 +6,7 @@ pub const StepStat = struct {
     name: []const u8,
     duration_ns: i128,
     peak_rss_kb: ?u64,
+    cpu_usage_percent: ?f64,
     success: bool,
 };
 
@@ -110,6 +111,10 @@ pub fn generateTestReport(
     var memory_chart = try drawBarChart(allocator, title, steps, .memory);
     defer memory_chart.deinit();
     try writeCanvas(allocator, io, output_dir, safe_name, "memory_chart", &memory_chart);
+
+    var cpu_chart = try drawBarChart(allocator, title, steps, .cpu);
+    defer cpu_chart.deinit();
+    try writeCanvas(allocator, io, output_dir, safe_name, "cpu_chart", &cpu_chart);
 }
 
 pub fn generateComparisonReport(
@@ -135,6 +140,7 @@ pub fn generateComparisonReport(
             .name = test_report.name,
             .duration_ns = total_duration,
             .peak_rss_kb = peak_memory,
+            .cpu_usage_percent = averageCpuUsage(test_report.steps),
             .success = success,
         });
     }
@@ -150,6 +156,24 @@ pub fn generateComparisonReport(
     var memory_chart = try drawBarChart(allocator, "SUBTEST MEMORY COMPARISON", rows.items, .memory);
     defer memory_chart.deinit();
     try writeCanvas(allocator, io, output_dir, "summary", "memory_chart", &memory_chart);
+
+    var cpu_chart = try drawBarChart(allocator, "SUBTEST CPU USAGE COMPARISON", rows.items, .cpu);
+    defer cpu_chart.deinit();
+    try writeCanvas(allocator, io, output_dir, "summary", "cpu_chart", &cpu_chart);
+}
+
+fn averageCpuUsage(steps: []const StepStat) ?f64 {
+    if (steps.len == 0) return null;
+    var total_duration_ns: i128 = 0;
+    var weighted_cpu: f64 = 0;
+    for (steps) |step| {
+        const cpu = step.cpu_usage_percent orelse return null;
+        if (step.duration_ns < 0 or !std.math.isFinite(cpu) or cpu < 0) return null;
+        total_duration_ns += step.duration_ns;
+        weighted_cpu += cpu * @as(f64, @floatFromInt(step.duration_ns));
+    }
+    if (total_duration_ns <= 0) return null;
+    return weighted_cpu / @as(f64, @floatFromInt(total_duration_ns));
 }
 
 fn safeFileName(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
@@ -192,7 +216,8 @@ fn drawTable(allocator: std.mem.Allocator, title: []const u8, steps: []const Ste
     canvas.text(24, 20, title, ink, 100);
     canvas.text(24, 58, "STEP", muted, 28);
     canvas.text(650, 58, "DURATION", muted, 18);
-    canvas.text(810, 58, "PEAK MEMORY", muted, 22);
+    canvas.text(810, 58, "CPU %", muted, 10);
+    canvas.text(900, 58, "MEMORY", muted, 12);
     canvas.text(1000, 58, "STATUS", muted, 12);
     canvas.rect(20, 78, width - 40, 1, grid);
 
@@ -205,16 +230,22 @@ fn drawTable(allocator: std.mem.Allocator, title: []const u8, steps: []const Ste
         else
             try allocator.dupe(u8, "N/A");
         defer allocator.free(memory);
+        const cpu = if (step.cpu_usage_percent) |percent|
+            try std.fmt.allocPrint(allocator, "{d:.1}%", .{percent})
+        else
+            try allocator.dupe(u8, "N/A");
+        defer allocator.free(cpu);
         canvas.text(24, y, step.name, ink, 96);
         canvas.text(650, y, duration, ink, 24);
-        canvas.text(810, y, memory, ink, 24);
+        canvas.text(810, y, cpu, ink, 14);
+        canvas.text(900, y, memory, ink, 20);
         canvas.text(1000, y, if (step.success) "OK" else "FAILED", if (step.success) green else red, 12);
         canvas.rect(20, y + 26, width - 40, 1, grid);
     }
     return canvas;
 }
 
-const ChartMetric = enum { duration, memory };
+const ChartMetric = enum { duration, memory, cpu };
 
 fn drawBarChart(
     allocator: std.mem.Allocator,
@@ -227,7 +258,11 @@ fn drawBarChart(
     var canvas = try Canvas.init(allocator, width, height, background);
     errdefer canvas.deinit();
     canvas.text(24, 20, title, ink, 100);
-    canvas.text(24, 48, if (metric == .duration) "SECONDS" else "MEGABYTES", muted, 24);
+    canvas.text(24, 48, switch (metric) {
+        .duration => "SECONDS",
+        .memory => "MEGABYTES",
+        .cpu => "CPU PERCENT",
+    }, muted, 24);
 
     const label_width: usize = 252;
     const bar_x = label_width + 24;
@@ -246,10 +281,11 @@ fn drawBarChart(
         if (value) |number| {
             const bar_width = if (number == 0) 0 else @max(@as(usize, 2), @as(usize, @intFromFloat((number / scale_max) * @as(f64, @floatFromInt(bar_max_width)))));
             canvas.rect(bar_x, y + 5, bar_width, 22, if (step.success) blue else red);
-            const label = if (metric == .duration)
-                try std.fmt.allocPrint(allocator, "{d:.3} S", .{number})
-            else
-                try std.fmt.allocPrint(allocator, "{d:.1} MB", .{number});
+            const label = switch (metric) {
+                .duration => try std.fmt.allocPrint(allocator, "{d:.3} S", .{number}),
+                .memory => try std.fmt.allocPrint(allocator, "{d:.1} MB", .{number}),
+                .cpu => try std.fmt.allocPrint(allocator, "{d:.1}%", .{number}),
+            };
             defer allocator.free(label);
             canvas.text(bar_x + bar_max_width + 14, y + 12, label, ink, 24);
         } else {
@@ -264,6 +300,7 @@ fn chartValue(step: StepStat, metric: ChartMetric) ?f64 {
     return switch (metric) {
         .duration => durationSeconds(step.duration_ns),
         .memory => if (step.peak_rss_kb) |rss| @as(f64, @floatFromInt(rss)) / 1024.0 else null,
+        .cpu => step.cpu_usage_percent,
     };
 }
 
@@ -432,4 +469,32 @@ test "output directory comes from results file path" {
     const nested_dir = try outputDirFor(allocator, "reports/results.txt");
     defer allocator.free(nested_dir);
     try std.testing.expectEqualStrings("reports", nested_dir);
+}
+
+test "CPU chart values preserve multicore percentages" {
+    const step = StepStat{
+        .name = "parallel step",
+        .duration_ns = 1_000_000_000,
+        .peak_rss_kb = null,
+        .cpu_usage_percent = 235.5,
+        .success = true,
+    };
+    try std.testing.expectEqual(@as(?f64, 235.5), chartValue(step, .cpu));
+}
+
+test "subtest CPU average is duration weighted and requires every measurement" {
+    const steps = [_]StepStat{
+        .{ .name = "short", .duration_ns = 1_000_000_000, .peak_rss_kb = null, .cpu_usage_percent = 10, .success = true },
+        .{ .name = "long", .duration_ns = 3_000_000_000, .peak_rss_kb = null, .cpu_usage_percent = 50, .success = true },
+    };
+    try std.testing.expectApproxEqAbs(@as(f64, 40), averageCpuUsage(&steps).?, 0.0001);
+
+    var missing = steps;
+    missing[1].cpu_usage_percent = null;
+    try std.testing.expectEqual(@as(?f64, null), averageCpuUsage(&missing));
+
+    var zero_duration = steps;
+    zero_duration[0].duration_ns = 0;
+    zero_duration[1].duration_ns = 0;
+    try std.testing.expectEqual(@as(?f64, null), averageCpuUsage(&zero_duration));
 }

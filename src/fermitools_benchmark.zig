@@ -11,6 +11,9 @@ const fmt = std.fmt;
 const http = std.http;
 const report = @import("report.zig");
 
+const linux_memory_marker = "__FTBENCH_MAX_RSS_KB__=";
+const linux_cpu_marker = "__FTBENCH_CPU_PERCENT__=";
+
 pub const Subtest = struct {
     name: []const u8,
     description: []const u8,
@@ -46,6 +49,7 @@ const CommandResult = struct {
     stdout_size: usize,
     stderr_size: usize,
     peak_rss_kb: ?u64,
+    cpu_usage_percent: ?f64,
     success: bool,
     error_message: ?[]const u8,
 };
@@ -238,6 +242,11 @@ pub fn main(init: process.Init) !void {
         } else {
             try stdout.interface.print("  Peak memory: unavailable\n", .{});
         }
+        if (result.cpu_usage_percent) |cpu| {
+            try stdout.interface.print("  CPU usage: {d:.1}%\n", .{cpu});
+        } else {
+            try stdout.interface.print("  CPU usage: unavailable\n", .{});
+        }
     }
 
     const total_end: i128 = @intCast(std.Io.Clock.now(.awake, app_io).nanoseconds);
@@ -392,7 +401,7 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
         &.{
             time_path,
             "-f",
-            "\n__FTBENCH_MAX_RSS_KB__=%M",
+            "\n" ++ linux_memory_marker ++ "%M\n" ++ linux_cpu_marker ++ "%P",
             "/bin/sh",
             "-c",
             command,
@@ -408,6 +417,7 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
             .stdout_size = 0,
             .stderr_size = 0,
             .peak_rss_kb = null,
+            .cpu_usage_percent = null,
             .success = false,
             .error_message = @errorName(err),
         };
@@ -423,7 +433,7 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
     const memory_marker = if (builtin.os.tag == .macos)
         "maximum resident set size (kbytes):"
     else
-        "__FTBENCH_MAX_RSS_KB__=";
+        linux_memory_marker;
     const marker_start = mem.lastIndexOf(u8, result.stderr, memory_marker);
     const peak_rss_kb = if (marker_start) |start| blk: {
         const value_start = start + memory_marker.len;
@@ -431,11 +441,15 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
         const value = mem.trim(u8, result.stderr[value_start..value_end], " \t\r\n");
         break :blk fmt.parseInt(u64, value, 10) catch null;
     } else null;
-    const stderr_size = if (marker_start) |start| blk: {
-        const content_start = if (start > 0 and result.stderr[start - 1] == '\n') start - 1 else start;
-        const marker_end = mem.indexOfScalarPos(u8, result.stderr, content_start, '\n') orelse result.stderr.len;
-        break :blk result.stderr.len - (marker_end - content_start);
-    } else result.stderr.len;
+    const mac_timing = if (builtin.os.tag == .macos) findMacTiming(result.stderr) else null;
+    const cpu_usage_percent = if (builtin.os.tag == .macos)
+        if (mac_timing) |timing| timing.cpu_usage_percent else null
+    else
+        parseLinuxCpuUsage(result.stderr);
+    const stderr_size = if (builtin.os.tag == .macos)
+        result.stderr.len
+    else
+        linuxStderrSize(result.stderr);
 
     const command_result = CommandResult{
         .name = name,
@@ -445,12 +459,70 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
         .stdout_size = result.stdout.len,
         .stderr_size = stderr_size,
         .peak_rss_kb = peak_rss_kb,
+        .cpu_usage_percent = cpu_usage_percent,
         .success = exit_code == 0,
         .error_message = if (exit_code != 0) "Non-zero exit code" else null,
     };
     allocator.free(result.stdout);
     allocator.free(result.stderr);
     return command_result;
+}
+
+const MacTiming = struct {
+    cpu_usage_percent: ?f64,
+};
+
+fn parseLinuxCpuUsage(stderr: []const u8) ?f64 {
+    const marker_start = mem.lastIndexOf(u8, stderr, linux_cpu_marker) orelse return null;
+    const value_start = marker_start + linux_cpu_marker.len;
+    const value_end = mem.indexOfScalarPos(u8, stderr, value_start, '\n') orelse stderr.len;
+    const value = mem.trim(u8, stderr[value_start..value_end], " \t\r\n");
+    if (value.len < 2 or value[value.len - 1] != '%') return null;
+    const percent = fmt.parseFloat(f64, value[0 .. value.len - 1]) catch return null;
+    if (!std.math.isFinite(percent) or percent < 0) return null;
+    return percent;
+}
+
+fn findMacTiming(stderr: []const u8) ?MacTiming {
+    var lines = mem.splitScalar(u8, stderr, '\n');
+    var found: ?MacTiming = null;
+    while (lines.next()) |line| {
+        const real_label = mem.indexOf(u8, line, " real") orelse continue;
+        const user_label = mem.indexOf(u8, line, " user") orelse continue;
+        const sys_label = mem.indexOf(u8, line, " sys") orelse continue;
+        if (!(real_label < user_label and user_label < sys_label)) continue;
+
+        const real = parseMacTimeValue(line[0..real_label]);
+        const user = parseMacTimeValue(line[real_label + " real".len .. user_label]);
+        const system = parseMacTimeValue(line[user_label + " user".len .. sys_label]);
+        const cpu_usage_percent = if (real) |elapsed| blk: {
+            if (elapsed <= 0) break :blk null;
+            const user_time = user orelse break :blk null;
+            const system_time = system orelse break :blk null;
+            const percent = (user_time + system_time) / elapsed * 100.0;
+            if (!std.math.isFinite(percent)) break :blk null;
+            break :blk percent;
+        } else null;
+        found = .{ .cpu_usage_percent = cpu_usage_percent };
+    }
+    return found;
+}
+
+fn parseMacTimeValue(value: []const u8) ?f64 {
+    const number = mem.trim(u8, value, " \t\r\n");
+    const parsed = fmt.parseFloat(f64, number) catch return null;
+    if (!std.math.isFinite(parsed) or parsed < 0) return null;
+    return parsed;
+}
+
+fn linuxStderrSize(stderr: []const u8) usize {
+    const memory_start = mem.lastIndexOf(u8, stderr, "\n" ++ linux_memory_marker);
+    const cpu_start = mem.lastIndexOf(u8, stderr, "\n" ++ linux_cpu_marker);
+    const start = if (memory_start) |memory|
+        if (cpu_start) |cpu| @min(memory, cpu) else memory
+    else
+        cpu_start orelse return stderr.len;
+    return start;
 }
 
 /// Download missing data files function and http requester
@@ -532,6 +604,7 @@ fn createDryRunResult(name: []const u8, command: []const u8) CommandResult {
         .stdout_size = 0,
         .stderr_size = 0,
         .peak_rss_kb = null,
+        .cpu_usage_percent = null,
         .success = true,
         .error_message = null,
     };
@@ -606,6 +679,12 @@ fn writeResults(
             try writer.interface.print("  Peak Memory: {} KiB ({d:.2} MiB)\n", .{ rss_kb, @as(f64, @floatFromInt(rss_kb)) / 1024.0 });
         } else {
             try writer.interface.print("  Peak Memory: unavailable\n", .{});
+        }
+
+        if (result.cpu_usage_percent) |cpu| {
+            try writer.interface.print("  CPU Usage:   {d:.1}%\n", .{cpu});
+        } else {
+            try writer.interface.print("  CPU Usage:   unavailable\n", .{});
         }
 
         if (result.error_message) |msg| {
@@ -720,6 +799,7 @@ fn generateReports(allocator: mem.Allocator, output_file: []const u8, results: [
                 .name = result.name,
                 .duration_ns = result.duration_ns,
                 .peak_rss_kb = result.peak_rss_kb,
+                .cpu_usage_percent = result.cpu_usage_percent,
                 .success = result.success,
             };
             index += 1;
@@ -838,6 +918,33 @@ test "config getDataPath" {
     const path2 = try config2.getDataPath(allocator, "test.fits");
     defer allocator.free(path2);
     try std.testing.expectEqualStrings("/data/fermi/test.fits", path2);
+}
+
+test "Linux CPU usage marker parsing" {
+    try std.testing.expectEqual(@as(?f64, 87.5), parseLinuxCpuUsage("command output\n" ++ linux_cpu_marker ++ "87.5%\n"));
+    try std.testing.expectEqual(@as(?f64, 250), parseLinuxCpuUsage(linux_cpu_marker ++ "250%"));
+    try std.testing.expectEqual(@as(?f64, null), parseLinuxCpuUsage(linux_cpu_marker ++ "bad%"));
+    try std.testing.expectEqual(@as(?f64, null), parseLinuxCpuUsage(linux_cpu_marker ++ "NaN%"));
+    try std.testing.expectEqual(@as(?f64, null), parseLinuxCpuUsage("no timing data"));
+}
+
+test "macOS CPU usage is derived from real user and system time" {
+    const timing = findMacTiming("0.40 real 0.60 user 0.20 sys\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?f64, 200), timing.cpu_usage_percent);
+
+    const zero_elapsed = findMacTiming("0.00 real 0.00 user 0.00 sys\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?f64, null), zero_elapsed.cpu_usage_percent);
+
+    const malformed = findMacTiming("bad real 0.10 user 0.10 sys\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?f64, null), malformed.cpu_usage_percent);
+    try std.testing.expectEqual(@as(?MacTiming, null), findMacTiming("time output without usage"));
+}
+
+test "Linux timing markers do not count as command stderr" {
+    const stderr = "command error\n\n" ++ linux_memory_marker ++ "1024\n" ++ linux_cpu_marker ++ "100%\n";
+    try std.testing.expectEqual("command error\n".len, linuxStderrSize(stderr));
+    const plain_stderr = "command error without markers";
+    try std.testing.expectEqual(plain_stderr.len, linuxStderrSize(plain_stderr));
 }
 
 test {
