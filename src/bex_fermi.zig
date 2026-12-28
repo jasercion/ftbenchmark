@@ -27,7 +27,6 @@ pub const BexConfig = struct {
     spacecraft_file: []const u8 = "L181126210218F4F0ED2738_SC00.fits",
     catalog_file: []const u8 = "gll_psc_v32.xml",
     input_model: []const u8 = "bex_LATxmlmodel.xml",
-    scripts_dir: []const u8 = "scripts",
     python: []const u8 = "python",
 
     // Intermediate and output files
@@ -97,7 +96,7 @@ pub fn appendBexCommands(
     defer allocator.free(catalog_path);
     const inputmodel_path = bex.input_model;
 
-    const lightcurve_script = try fmt.allocPrint(allocator, "{s}/bex_lightcurve.py", .{bex.scripts_dir});
+    const lightcurve_script = try fmt.allocPrint(allocator, "{s}/bex_lightcurve.py", .{config.scripts_dir});
     defer allocator.free(lightcurve_script);
 
     // 1. Create photon file list (if needed)
@@ -230,7 +229,7 @@ pub fn appendBexCommands(
     if (bex.use_probability) {
         try commands.append(.{
             .name = "make4FGLxml - Generate source model",
-            .command = try fmt.allocPrint(allocator, "PYTHONPATH='{s}' '{s}' -c \"import sys; from make4FGLxml import srcList; srcList(sys.argv[1], sys.argv[2], sys.argv[3]).makeModel(psForce=True, E2CAT=True, oldNames=True, makeRegion=False)\" '{s}' '{s}' '{s}'", .{ bex.scripts_dir, bex.python, catalog_path, bex.eventfile_gti, inputmodel_path }),
+            .command = try fmt.allocPrint(allocator, "PYTHONPATH='{s}' '{s}' -c \"import sys; from make4FGLxml import srcList; srcList(sys.argv[1], sys.argv[2], sys.argv[3]).makeModel(psForce=True, E2CAT=True, oldNames=True, makeRegion=False)\" '{s}' '{s}' '{s}'", .{ config.scripts_dir, bex.python, catalog_path, bex.eventfile_gti, inputmodel_path }),
         });
 
         if (bex.dodiffuse) {
@@ -351,7 +350,7 @@ pub fn appendBexCommands(
 
 test "bex appendCommands" {
     const allocator = std.testing.allocator;
-    const config = benchmark.Config{};
+    const config = benchmark.Config{ .scripts_dir = "/test/bex-scripts" };
     var commands = std.array_list.Managed(benchmark.CommandDef).init(allocator);
     defer {
         for (commands.items) |cmd| {
@@ -365,6 +364,8 @@ test "bex appendCommands" {
     try std.testing.expect(std.mem.indexOf(u8, commands.items[2].command, "--barycenter true") != null);
     try std.testing.expect(std.mem.indexOf(u8, commands.items[3].command, "tmin=$tstart tmax=$tstop") != null);
     try std.testing.expect(std.mem.indexOf(u8, commands.items[5].command, "srcList(sys.argv[1]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, commands.items[2].command, "/test/bex-scripts/bex_lightcurve.py") != null);
+    try std.testing.expect(std.mem.indexOf(u8, commands.items[5].command, "PYTHONPATH='/test/bex-scripts'") != null);
     try std.testing.expect(std.mem.indexOf(u8, commands.items[8].command, "target=\"4FGL J1256.1-0547\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, commands.items[10].command, "--source-column '4FGL J1256.1-0547'") != null);
 }

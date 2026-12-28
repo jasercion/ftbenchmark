@@ -13,6 +13,7 @@ const report = @import("report.zig");
 
 const linux_memory_marker = "__FTBENCH_MAX_RSS_KB__=";
 const linux_cpu_marker = "__FTBENCH_CPU_PERCENT__=";
+const max_stderr_excerpt_bytes = 4096;
 
 pub const Subtest = struct {
     name: []const u8,
@@ -48,6 +49,7 @@ const CommandResult = struct {
     duration_ns: i128,
     stdout_size: usize,
     stderr_size: usize,
+    stderr_text: ?[]const u8,
     peak_rss_kb: ?u64,
     cpu_usage_percent: ?f64,
     success: bool,
@@ -58,6 +60,7 @@ const CommandResult = struct {
 pub const Config = struct {
     // Data input path (directory containing input files)
     data_path: []const u8 = ".",
+    scripts_dir: []const u8 = "scripts",
 
     /// Get the full path to a file in the data directory
     pub fn getDataPath(self: Config, allocator: mem.Allocator, filename: []const u8) ![]const u8 {
@@ -88,6 +91,7 @@ pub fn main(init: process.Init) !void {
     var dry_run = false;
     var verbose = false;
     var data_path: []const u8 = ".";
+    var requested_scripts_dir: ?[]const u8 = null;
     var selected_subtests = std.array_list.Managed([]const u8).init(allocator);
     defer selected_subtests.deinit();
 
@@ -102,6 +106,11 @@ pub fn main(init: process.Init) !void {
             i += 1;
             if (i < args.items.len) {
                 data_path = args.items[i];
+            }
+        } else if (mem.eql(u8, args.items[i], "--scripts-dir")) {
+            i += 1;
+            if (i < args.items.len) {
+                requested_scripts_dir = args.items[i];
             }
         } else if (mem.eql(u8, args.items[i], "--subtest") or
             mem.eql(u8, args.items[i], "--subtests") or
@@ -157,8 +166,18 @@ pub fn main(init: process.Init) !void {
         };
     }
 
+    const scripts_dir = resolveScriptsDir(allocator, requested_scripts_dir) catch |err| {
+        var buffer: [4096]u8 = undefined;
+        var stderr = std.Io.File.stderr().writer(app_io, &buffer);
+        try stderr.interface.print("Error: Could not locate scripts/bex_lightcurve.py: {s}\n", .{@errorName(err)});
+        try stderr.interface.flush();
+        return;
+    };
+    defer allocator.free(scripts_dir);
+
     var config = Config{
         .data_path = data_path,
+        .scripts_dir = scripts_dir,
     };
     _ = &config;
 
@@ -166,7 +185,12 @@ pub fn main(init: process.Init) !void {
     try downloadMissingDataFiles(&config, allocator);
 
     var results = std.array_list.Managed(CommandResult).init(allocator);
-    defer results.deinit();
+    defer {
+        for (results.items) |result| {
+            if (result.stderr_text) |stderr_text| allocator.free(stderr_text);
+        }
+        results.deinit();
+    }
 
     var stdout_buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(app_io, &stdout_buffer);
@@ -178,8 +202,9 @@ pub fn main(init: process.Init) !void {
         \\
         \\Configuration:
         \\  Data Path: {s}
+        \\  Scripts Dir: {s}
         \\  Subtests:  
-    , .{config.data_path});
+    , .{ config.data_path, config.scripts_dir });
     if (selected_subtests.items.len == 0) {
         try stdout.interface.print("all (", .{});
         for (available_subtests, 0..) |st, idx| {
@@ -288,6 +313,7 @@ fn printUsage() !void {
         \\
         \\Options:
         \\  -d, --data-path <DIR>    Directory containing input data files (default: current directory)
+        \\  --scripts-dir <DIR>      Directory containing BEX helper scripts (auto-detected by default)
         \\  -o, --output <FILE>      Output file for benchmark results (default: benchmark_results.txt)
         \\  -s, --subtest <NAMES>    Select subtest(s) to run (e.g. binned_likelihood, bex_fermi, or comma-separated; default: all)
         \\  --dry-run                Print commands without executing them
@@ -418,6 +444,7 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
             .duration_ns = end_time - start_time,
             .stdout_size = 0,
             .stderr_size = 0,
+            .stderr_text = null,
             .peak_rss_kb = null,
             .cpu_usage_percent = null,
             .success = false,
@@ -452,6 +479,11 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
         result.stderr.len
     else
         linuxStderrSize(result.stderr);
+    const stderr_excerpt = commandStderrExcerpt(result.stderr, builtin.os.tag == .macos);
+    const stderr_text = if (exit_code != 0 and stderr_excerpt.len > 0)
+        allocator.dupe(u8, stderr_excerpt) catch null
+    else
+        null;
 
     const command_result = CommandResult{
         .name = name,
@@ -460,6 +492,7 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
         .duration_ns = end_time - start_time,
         .stdout_size = result.stdout.len,
         .stderr_size = stderr_size,
+        .stderr_text = stderr_text,
         .peak_rss_kb = peak_rss_kb,
         .cpu_usage_percent = cpu_usage_percent,
         .success = exit_code == 0,
@@ -525,6 +558,53 @@ fn linuxStderrSize(stderr: []const u8) usize {
     else
         cpu_start orelse return stderr.len;
     return start;
+}
+
+fn commandStderrExcerpt(stderr: []const u8, macos: bool) []const u8 {
+    const output = if (macos) blk: {
+        var offset: usize = 0;
+        while (offset < stderr.len) {
+            const line_end = mem.indexOfScalarPos(u8, stderr, offset, '\n') orelse stderr.len;
+            if (mem.indexOf(u8, stderr[offset..line_end], " real") != null) break :blk stderr[0..offset];
+            offset = if (line_end < stderr.len) line_end + 1 else line_end;
+        }
+        break :blk stderr;
+    } else stderr[0..linuxStderrSize(stderr)];
+
+    if (output.len <= max_stderr_excerpt_bytes) return output;
+    var start = output.len - max_stderr_excerpt_bytes;
+    if (mem.indexOfScalarPos(u8, output, start, '\n')) |newline| start = newline + 1;
+    return output[start..];
+}
+
+fn resolveScriptsDir(allocator: mem.Allocator, requested_dir: ?[]const u8) ![]u8 {
+    if (requested_dir) |path| {
+        return (try validScriptsDirAlloc(allocator, path)) orelse error.ScriptsDirectoryNotFound;
+    }
+
+    const executable_dir = try process.executableDirPathAlloc(app_io, allocator);
+    defer allocator.free(executable_dir);
+    const executable_candidates = [_][]const u8{ "scripts", "../scripts", "../../scripts" };
+    for (executable_candidates) |relative_path| {
+        const candidate = try fs.path.join(allocator, &.{ executable_dir, relative_path });
+        defer allocator.free(candidate);
+        if (try validScriptsDirAlloc(allocator, candidate)) |resolved| return resolved;
+    }
+
+    const cwd = try process.currentPathAlloc(app_io, allocator);
+    defer allocator.free(cwd);
+    const cwd_candidate = try fs.path.join(allocator, &.{ cwd, "scripts" });
+    defer allocator.free(cwd_candidate);
+    return (try validScriptsDirAlloc(allocator, cwd_candidate)) orelse error.ScriptsDirectoryNotFound;
+}
+
+fn validScriptsDirAlloc(allocator: mem.Allocator, path: []const u8) !?[]u8 {
+    const script_path = try fs.path.join(allocator, &.{ path, "bex_lightcurve.py" });
+    defer allocator.free(script_path);
+    std.Io.Dir.cwd().access(app_io, script_path, .{}) catch return null;
+    const real_path = try std.Io.Dir.cwd().realPathFileAlloc(app_io, path, allocator);
+    defer allocator.free(real_path);
+    return try allocator.dupe(u8, real_path);
 }
 
 /// Download missing data files function and http requester
@@ -605,6 +685,7 @@ fn createDryRunResult(name: []const u8, command: []const u8) CommandResult {
         .duration_ns = 0,
         .stdout_size = 0,
         .stderr_size = 0,
+        .stderr_text = null,
         .peak_rss_kb = null,
         .cpu_usage_percent = null,
         .success = true,
@@ -635,6 +716,7 @@ fn writeResults(
         \\
         \\Configuration:
         \\  Data Path:   {s}
+        \\  Scripts Dir: {s}
         \\
         \\================================================================================
         \\  INDIVIDUAL COMMAND RESULTS
@@ -642,6 +724,7 @@ fn writeResults(
         \\
     , .{
         config.data_path,
+        config.scripts_dir,
     });
 
     // Write individual results
@@ -691,6 +774,15 @@ fn writeResults(
 
         if (result.error_message) |msg| {
             try writer.interface.print("  Error:       {s}\n", .{msg});
+        }
+        if (result.stderr_text) |stderr_text| {
+            try writer.interface.print("  Stderr:\n", .{});
+            var line_start: usize = 0;
+            while (line_start < stderr_text.len) {
+                const line_end = mem.indexOfScalarPos(u8, stderr_text, line_start, '\n') orelse stderr_text.len;
+                try writer.interface.print("    {s}\n", .{stderr_text[line_start..line_end]});
+                line_start = if (line_end < stderr_text.len) line_end + 1 else line_end;
+            }
         }
     }
 
@@ -947,6 +1039,21 @@ test "Linux timing markers do not count as command stderr" {
     try std.testing.expectEqual("command error\n".len, linuxStderrSize(stderr));
     const plain_stderr = "command error without markers";
     try std.testing.expectEqual(plain_stderr.len, linuxStderrSize(plain_stderr));
+}
+
+test "command stderr excerpt trims timing data and is bounded" {
+    const linux_stderr = "first error\n\n" ++ linux_memory_marker ++ "1024\n" ++ linux_cpu_marker ++ "100%\n";
+    try std.testing.expectEqualStrings("first error\n", commandStderrExcerpt(linux_stderr, false));
+
+    const mac_stderr = "first error\n0.02 real 0.01 user 0.01 sys\nmaximum resident set size (kbytes): 1024\n";
+    try std.testing.expectEqualStrings("first error\n", commandStderrExcerpt(mac_stderr, true));
+
+    const long_stderr = try std.testing.allocator.alloc(u8, max_stderr_excerpt_bytes + 100);
+    defer std.testing.allocator.free(long_stderr);
+    @memset(long_stderr, 'x');
+    const excerpt = commandStderrExcerpt(long_stderr, false);
+    try std.testing.expectEqual(max_stderr_excerpt_bytes, excerpt.len);
+    try std.testing.expectEqualStrings(long_stderr[100..], excerpt);
 }
 
 test {
