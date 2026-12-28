@@ -657,7 +657,11 @@ fn downloadFile(allocator: mem.Allocator, url: []const u8, dest_path: []const u8
         defer allocator.free(result.stdout);
         defer allocator.free(result.stderr);
 
-        if (!result.term.success()) {
+        const failed = switch (result.term) {
+            .exited => |code| code != 0,
+            else => true,
+        };
+        if (failed) {
             std.debug.print("Download failed. stderr: {s}\n", .{result.stderr});
             return error.DownloadFailed;
         }
@@ -671,7 +675,11 @@ fn runDownloadCommand(allocator: mem.Allocator, argv: []const []const u8) !void 
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
 
-    if (!result.term.success()) {
+    const failed = switch (result.term) {
+        .exited => |code| code != 0,
+        else => true,
+    };
+    if (failed) {
         return error.CommandFailed;
     }
 }
