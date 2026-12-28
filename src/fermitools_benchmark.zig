@@ -304,6 +304,8 @@ fn printUsage() !void {
         \\      * L181126210218F4F0ED2738_PH*.fits (photon event files)
         \\      * L181126210218F4F0ED2738_SC00.fits (spacecraft file)
         \\      * gll_psc_v32.xml (LAT catalog file)
+        \\      * scripts/make4FGLxml.py and scripts/bex_lightcurve.py (BEX helpers)
+        \\      * Python with astropy and numpy (BEX helpers)
         \\
         \\Example:
         \\  fermi_benchmark --data-path /path/to/fermi/data --output results.txt
@@ -849,8 +851,8 @@ test "command building all subtests" {
         allocator.free(commands);
     }
 
-    // 9 commands from binned_likelihood + 8 commands from bex_fermi = 17
-    try std.testing.expectEqual(@as(usize, 17), commands.len);
+    // 9 commands from binned_likelihood + 11 commands from bex_fermi = 20
+    try std.testing.expectEqual(@as(usize, 20), commands.len);
     for (commands[0..9]) |command| try std.testing.expectEqualStrings("binned_likelihood", command.subtest);
     for (commands[9..]) |command| try std.testing.expectEqualStrings("bex_fermi", command.subtest);
 }
@@ -882,7 +884,7 @@ test "command building bex_fermi only" {
         allocator.free(commands);
     }
 
-    try std.testing.expectEqual(@as(usize, 8), commands.len);
+    try std.testing.expectEqual(@as(usize, 11), commands.len);
 }
 
 test "subtest name matching" {

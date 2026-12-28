@@ -18,15 +18,17 @@ pub fn generateReport(
 pub const BexConfig = struct {
     // Source identification & position
     source_name: []const u8 = "3C279",
-    target_name: []const u8 = "_3C279",
+    target_name: []const u8 = "4FGL J1256.1-0547",
     ra: f64 = 193.98,
     dec: f64 = -5.82,
 
     // File names & lists
     ft1_list: []const u8 = "plist.dat",
-    spacecraft_file: []const u8 = "lat_spacecraft_merged.fits",
-    catalog_file: []const u8 = "gll_psc_v40.fit",
+    spacecraft_file: []const u8 = "L181126210218F4F0ED2738_SC00.fits",
+    catalog_file: []const u8 = "gll_psc_v32.xml",
     input_model: []const u8 = "bex_LATxmlmodel.xml",
+    scripts_dir: []const u8 = "scripts",
+    python: []const u8 = "python",
 
     // Intermediate and output files
     eventfile_raw: []const u8 = "bex_eventfile0.0.fits",
@@ -36,6 +38,8 @@ pub const BexConfig = struct {
     eventfile_prob: []const u8 = "bex_eventfile2.fits",
     lc_file: []const u8 = "lc_bex.fits",
     lc_bary_file: []const u8 = "lc_bex_bary.fits",
+    time_file: []const u8 = "bex_times.txt",
+    output_file: []const u8 = "lc_3C279.dmp1.out",
 
     // Time & binning parameters
     bin_size: f64 = 500.0,
@@ -45,6 +49,7 @@ pub const BexConfig = struct {
     // Aperture & energy parameters
     roi: f64 = 3.0,
     roi_inner: f64 = 0.0,
+    pthreshold: f64 = 0.0,
     emin: f64 = 100.0,
     emax: f64 = 500000.0,
 
@@ -88,8 +93,12 @@ pub fn appendBexCommands(
     const spacecraft_path = try config.getDataPath(allocator, bex.spacecraft_file);
     defer allocator.free(spacecraft_path);
 
-    const inputmodel_path = try config.getDataPath(allocator, bex.input_model);
-    defer allocator.free(inputmodel_path);
+    const catalog_path = try config.getDataPath(allocator, bex.catalog_file);
+    defer allocator.free(catalog_path);
+    const inputmodel_path = bex.input_model;
+
+    const lightcurve_script = try fmt.allocPrint(allocator, "{s}/bex_lightcurve.py", .{bex.scripts_dir});
+    defer allocator.free(lightcurve_script);
 
     // 1. Create photon file list (if needed)
     if (mem.eql(u8, config.data_path, ".")) {
@@ -148,24 +157,39 @@ pub fn appendBexCommands(
         break :blk bex.eventfile_filtered;
     } else bex.eventfile_raw;
 
+    // Determine the usable photon time range from the event and spacecraft files.
+    try commands.append(.{
+        .name = "Determine light-curve time range",
+        .command = try fmt.allocPrint(allocator, "'{s}' '{s}' times --photon '{s}' --spacecraft '{s}' --barycenter {s} --tmin {d:.1} --tmax {d:.1} --output '{s}'", .{
+            bex.python,
+            lightcurve_script,
+            selected_ft1,
+            spacecraft_path,
+            if (bex.barycenter) "true" else "false",
+            bex.tmin,
+            bex.tmax,
+            bex.time_file,
+        }),
+    });
+
     // 3. gtselect - Time and zenith cuts
     try commands.append(.{
         .name = "gtselect - Time and zenith cuts",
         .command = try fmt.allocPrint(allocator,
+            \\read tstart tstop < '{s}' && \
             \\gtselect chatter=2 \
             \\  infile={s} outfile={s} \
             \\  ra={d:.4} dec={d:.4} rad={d:.1} \
-            \\  tmin={d:.1} tmax={d:.1} \
+            \\  tmin=$tstart tmax=$tstop \
             \\  emin={d:.0} emax={d:.0} zmax={d:.0} \
             \\  evclass={} evtype={}
         , .{
+            bex.time_file,
             selected_ft1,
             bex.eventfile_cut,
             bex.ra,
             bex.dec,
             bex.roi,
-            bex.tmin,
-            bex.tmax,
             bex.emin,
             bex.emax,
             bex.zenith_limit,
@@ -204,6 +228,11 @@ pub fn appendBexCommands(
 
     // 5. Probability photometry steps (diffuse response & source probabilities)
     if (bex.use_probability) {
+        try commands.append(.{
+            .name = "make4FGLxml - Generate source model",
+            .command = try fmt.allocPrint(allocator, "PYTHONPATH='{s}' '{s}' -c \"import sys; from make4FGLxml import srcList; srcList(sys.argv[1], sys.argv[2], sys.argv[3]).makeModel(psForce=True, E2CAT=True, oldNames=True, makeRegion=False)\" '{s}' '{s}' '{s}'", .{ bex.scripts_dir, bex.python, catalog_path, bex.eventfile_gti, inputmodel_path }),
+        });
+
         if (bex.dodiffuse) {
             try commands.append(.{
                 .name = "gtdiffrsp - Calculate diffuse response",
@@ -240,15 +269,15 @@ pub fn appendBexCommands(
     try commands.append(.{
         .name = "gtbin LC - Create light curve",
         .command = try fmt.allocPrint(allocator,
+            \\read tstart tstop < '{s}' && \
             \\gtbin chatter=2 algorithm=LC \
             \\  evfile={s} outfile={s} scfile={s} \
-            \\  tbinalg=LIN tstart={d:.1} tstop={d:.1} dtime={d:.1}
+            \\  tbinalg=LIN tstart=$tstart tstop=$tstop dtime={d:.1}
         , .{
+            bex.time_file,
             bex.eventfile_gti,
             bex.lc_file,
             spacecraft_path,
-            bex.tmin,
-            bex.tmax,
             bex.bin_size,
         }),
     });
@@ -260,7 +289,7 @@ pub fn appendBexCommands(
             .command = try fmt.allocPrint(allocator,
                 \\gtexposure chatter=2 \
                 \\  infile={s} scfile={s} \
-                \\  irfs={s} srcmdl={s} target={s}
+                \\  irfs={s} srcmdl={s} target="{s}"
             , .{
                 bex.lc_file,
                 spacecraft_path,
@@ -302,6 +331,22 @@ pub fn appendBexCommands(
             }),
         });
     }
+
+    try commands.append(.{
+        .name = "pweight - Write probability-weighted light curve",
+        .command = try fmt.allocPrint(allocator, "'{s}' '{s}' lc --light-curve '{s}' --event-probabilities '{s}' --bary-light-curve '{s}' --source-column '{s}' --base-name '{s}' --output '{s}' --use-probability {s} --threshold {d:.4}", .{
+            bex.python,
+            lightcurve_script,
+            bex.lc_file,
+            bex.eventfile_prob,
+            if (bex.barycenter) bex.lc_bary_file else "",
+            bex.target_name,
+            bex.source_name,
+            bex.output_file,
+            if (bex.use_probability) "true" else "false",
+            bex.pthreshold,
+        }),
+    });
 }
 
 test "bex appendCommands" {
@@ -316,7 +361,12 @@ test "bex appendCommands" {
     }
 
     try appendCommands(allocator, &commands, config);
-    try std.testing.expectEqual(@as(usize, 8), commands.items.len);
+    try std.testing.expectEqual(@as(usize, 11), commands.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, commands.items[2].command, "--barycenter true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, commands.items[3].command, "tmin=$tstart tmax=$tstop") != null);
+    try std.testing.expect(std.mem.indexOf(u8, commands.items[5].command, "srcList(sys.argv[1]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, commands.items[8].command, "target=\"4FGL J1256.1-0547\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, commands.items[10].command, "--source-column '4FGL J1256.1-0547'") != null);
 }
 
 test "bex custom config with annulus and diffuse" {
@@ -338,5 +388,5 @@ test "bex custom config with annulus and diffuse" {
     };
 
     try appendBexCommands(allocator, &commands, config, custom);
-    try std.testing.expectEqual(@as(usize, 10), commands.items.len);
+    try std.testing.expectEqual(@as(usize, 13), commands.items.len);
 }
