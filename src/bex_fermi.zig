@@ -67,7 +67,7 @@ pub const BexConfig = struct {
 
     // Pipeline feature flags
     use_probability: bool = true,
-    dodiffuse: bool = false,
+    dodiffuse: bool = true,
     barycenter: bool = true,
 };
 
@@ -360,14 +360,16 @@ test "bex appendCommands" {
     }
 
     try appendCommands(allocator, &commands, config);
-    try std.testing.expectEqual(@as(usize, 11), commands.items.len);
+    try std.testing.expectEqual(@as(usize, 12), commands.items.len);
     try std.testing.expect(std.mem.indexOf(u8, commands.items[2].command, "--barycenter true") != null);
     try std.testing.expect(std.mem.indexOf(u8, commands.items[3].command, "tmin=$tstart tmax=$tstop") != null);
     try std.testing.expect(std.mem.indexOf(u8, commands.items[5].command, "srcList(sys.argv[1]") != null);
     try std.testing.expect(std.mem.indexOf(u8, commands.items[2].command, "/test/bex-scripts/bex_lightcurve.py") != null);
     try std.testing.expect(std.mem.indexOf(u8, commands.items[5].command, "PYTHONPATH='/test/bex-scripts'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, commands.items[8].command, "target=\"4FGL J1256.1-0547\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, commands.items[10].command, "--source-column '4FGL J1256.1-0547'") != null);
+    try std.testing.expect(std.mem.startsWith(u8, commands.items[6].command, "gtdiffrsp"));
+    try std.testing.expect(std.mem.startsWith(u8, commands.items[7].command, "gtsrcprob"));
+    try std.testing.expect(std.mem.indexOf(u8, commands.items[9].command, "target=\"4FGL J1256.1-0547\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, commands.items[11].command, "--source-column '4FGL J1256.1-0547'") != null);
 }
 
 test "bex custom config with annulus and diffuse" {
