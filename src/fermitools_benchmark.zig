@@ -11,6 +11,10 @@ const fmt = std.fmt;
 const http = std.http;
 const report = @import("report.zig");
 
+const linux_memory_marker = "__FTBENCH_MAX_RSS_KB__=";
+const linux_cpu_marker = "__FTBENCH_CPU_PERCENT__=";
+const max_stderr_excerpt_bytes = 4096;
+
 pub const Subtest = struct {
     name: []const u8,
     description: []const u8,
@@ -45,7 +49,9 @@ const CommandResult = struct {
     duration_ns: i128,
     stdout_size: usize,
     stderr_size: usize,
+    stderr_text: ?[]const u8,
     peak_rss_kb: ?u64,
+    cpu_usage_percent: ?f64,
     success: bool,
     error_message: ?[]const u8,
 };
@@ -54,6 +60,7 @@ const CommandResult = struct {
 pub const Config = struct {
     // Data input path (directory containing input files)
     data_path: []const u8 = ".",
+    scripts_dir: []const u8 = "scripts",
 
     /// Get the full path to a file in the data directory
     pub fn getDataPath(self: Config, allocator: mem.Allocator, filename: []const u8) ![]const u8 {
@@ -84,6 +91,7 @@ pub fn main(init: process.Init) !void {
     var dry_run = false;
     var verbose = false;
     var data_path: []const u8 = ".";
+    var requested_scripts_dir: ?[]const u8 = null;
     var selected_subtests = std.array_list.Managed([]const u8).init(allocator);
     defer selected_subtests.deinit();
 
@@ -98,6 +106,11 @@ pub fn main(init: process.Init) !void {
             i += 1;
             if (i < args.items.len) {
                 data_path = args.items[i];
+            }
+        } else if (mem.eql(u8, args.items[i], "--scripts-dir")) {
+            i += 1;
+            if (i < args.items.len) {
+                requested_scripts_dir = args.items[i];
             }
         } else if (mem.eql(u8, args.items[i], "--subtest") or
             mem.eql(u8, args.items[i], "--subtests") or
@@ -153,8 +166,18 @@ pub fn main(init: process.Init) !void {
         };
     }
 
+    const scripts_dir = resolveScriptsDir(allocator, requested_scripts_dir) catch |err| {
+        var buffer: [4096]u8 = undefined;
+        var stderr = std.Io.File.stderr().writer(app_io, &buffer);
+        try stderr.interface.print("Error: Could not locate scripts/bex_lightcurve.py: {s}\n", .{@errorName(err)});
+        try stderr.interface.flush();
+        return;
+    };
+    defer allocator.free(scripts_dir);
+
     var config = Config{
         .data_path = data_path,
+        .scripts_dir = scripts_dir,
     };
     _ = &config;
 
@@ -162,7 +185,12 @@ pub fn main(init: process.Init) !void {
     try downloadMissingDataFiles(&config, allocator);
 
     var results = std.array_list.Managed(CommandResult).init(allocator);
-    defer results.deinit();
+    defer {
+        for (results.items) |result| {
+            if (result.stderr_text) |stderr_text| allocator.free(stderr_text);
+        }
+        results.deinit();
+    }
 
     var stdout_buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(app_io, &stdout_buffer);
@@ -174,8 +202,9 @@ pub fn main(init: process.Init) !void {
         \\
         \\Configuration:
         \\  Data Path: {s}
+        \\  Scripts Dir: {s}
         \\  Subtests:  
-    , .{config.data_path});
+    , .{ config.data_path, config.scripts_dir });
     if (selected_subtests.items.len == 0) {
         try stdout.interface.print("all (", .{});
         for (available_subtests, 0..) |st, idx| {
@@ -238,6 +267,11 @@ pub fn main(init: process.Init) !void {
         } else {
             try stdout.interface.print("  Peak memory: unavailable\n", .{});
         }
+        if (result.cpu_usage_percent) |cpu| {
+            try stdout.interface.print("  CPU usage: {d:.1}%\n", .{cpu});
+        } else {
+            try stdout.interface.print("  CPU usage: unavailable\n", .{});
+        }
     }
 
     const total_end: i128 = @intCast(std.Io.Clock.now(.awake, app_io).nanoseconds);
@@ -279,6 +313,7 @@ fn printUsage() !void {
         \\
         \\Options:
         \\  -d, --data-path <DIR>    Directory containing input data files (default: current directory)
+        \\  --scripts-dir <DIR>      Directory containing BEX helper scripts (auto-detected by default)
         \\  -o, --output <FILE>      Output file for benchmark results (default: benchmark_results.txt)
         \\  -s, --subtest <NAMES>    Select subtest(s) to run (e.g. binned_likelihood, bex_fermi, or comma-separated; default: all)
         \\  --dry-run                Print commands without executing them
@@ -295,6 +330,8 @@ fn printUsage() !void {
         \\      * L181126210218F4F0ED2738_PH*.fits (photon event files)
         \\      * L181126210218F4F0ED2738_SC00.fits (spacecraft file)
         \\      * gll_psc_v32.xml (LAT catalog file)
+        \\      * scripts/make4FGLxml.py and scripts/bex_lightcurve.py (BEX helpers)
+        \\      * Python with astropy and numpy (BEX helpers)
         \\
         \\Example:
         \\  fermi_benchmark --data-path /path/to/fermi/data --output results.txt
@@ -372,31 +409,30 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
         std.Io.Dir.cwd().access(app_io, "/usr/bin/time", .{}) catch break :blk false;
         break :blk true;
     };
-    var conda_time_path: ?[]u8 = null;
-    defer if (conda_time_path) |path| allocator.free(path);
-    const time_path = if (system_time_available)
-        "/usr/bin/time"
-    else if (app_environ_map.get("CONDA_PREFIX")) |conda_prefix| blk: {
-        const path = fmt.allocPrint(allocator, "{s}/bin/time", .{conda_prefix}) catch break :blk "/usr/bin/time";
+    const conda_time_path = if (app_environ_map.get("CONDA_PREFIX")) |conda_prefix| blk: {
+        const path = fmt.allocPrint(allocator, "{s}/bin/time", .{conda_prefix}) catch break :blk null;
         std.Io.Dir.cwd().access(app_io, path, .{}) catch {
             allocator.free(path);
-            break :blk "/usr/bin/time";
+            break :blk null;
         };
-        conda_time_path = path;
         break :blk path;
-    } else "/usr/bin/time";
+    } else null;
+    defer if (conda_time_path) |path| allocator.free(path);
+    const use_conda_time = conda_time_path != null and (builtin.os.tag == .macos or !system_time_available);
+    const use_gnu_time = builtin.os.tag != .macos or use_conda_time;
+    const time_path = if (use_conda_time) conda_time_path.? else "/usr/bin/time";
 
-    const argv: []const []const u8 = if (builtin.os.tag == .macos)
-        &.{ time_path, "-l", "/bin/sh", "-c", command }
-    else
+    const argv: []const []const u8 = if (use_gnu_time)
         &.{
             time_path,
             "-f",
-            "\n__FTBENCH_MAX_RSS_KB__=%M",
+            "\n" ++ linux_memory_marker ++ "%M\n" ++ linux_cpu_marker ++ "%P",
             "/bin/sh",
             "-c",
             command,
-        };
+        }
+    else
+        &.{ time_path, "-l", "/bin/sh", "-c", command };
 
     const result = std.process.run(allocator, app_io, .{ .argv = argv }) catch |err| {
         const end_time: i128 = @intCast(std.Io.Clock.now(.awake, app_io).nanoseconds);
@@ -407,7 +443,9 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
             .duration_ns = end_time - start_time,
             .stdout_size = 0,
             .stderr_size = 0,
+            .stderr_text = null,
             .peak_rss_kb = null,
+            .cpu_usage_percent = null,
             .success = false,
             .error_message = @errorName(err),
         };
@@ -420,22 +458,27 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
         else => 255,
     };
 
-    const memory_marker = if (builtin.os.tag == .macos)
-        "maximum resident set size (kbytes):"
-    else
-        "__FTBENCH_MAX_RSS_KB__=";
-    const marker_start = mem.lastIndexOf(u8, result.stderr, memory_marker);
-    const peak_rss_kb = if (marker_start) |start| blk: {
-        const value_start = start + memory_marker.len;
+    const marker_start = mem.lastIndexOf(u8, result.stderr, linux_memory_marker);
+    const peak_rss_kb = if (use_gnu_time) blk: {
+        const start = marker_start orelse break :blk null;
+        const value_start = start + linux_memory_marker.len;
         const value_end = mem.indexOfScalarPos(u8, result.stderr, value_start, '\n') orelse result.stderr.len;
         const value = mem.trim(u8, result.stderr[value_start..value_end], " \t\r\n");
         break :blk fmt.parseInt(u64, value, 10) catch null;
     } else null;
-    const stderr_size = if (marker_start) |start| blk: {
-        const content_start = if (start > 0 and result.stderr[start - 1] == '\n') start - 1 else start;
-        const marker_end = mem.indexOfScalarPos(u8, result.stderr, content_start, '\n') orelse result.stderr.len;
-        break :blk result.stderr.len - (marker_end - content_start);
-    } else result.stderr.len;
+    const mac_timing = if (use_gnu_time) null else findMacTiming(result.stderr);
+    const cpu_usage_percent = if (use_gnu_time)
+        parseLinuxCpuUsage(result.stderr)
+    else if (mac_timing) |timing|
+        timing.cpu_usage_percent
+    else
+        null;
+    const stderr_size = if (use_gnu_time) linuxStderrSize(result.stderr) else result.stderr.len;
+    const stderr_excerpt = commandStderrExcerpt(result.stderr, !use_gnu_time);
+    const stderr_text = if (exit_code != 0 and stderr_excerpt.len > 0)
+        allocator.dupe(u8, stderr_excerpt) catch null
+    else
+        null;
 
     const command_result = CommandResult{
         .name = name,
@@ -444,13 +487,119 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
         .duration_ns = end_time - start_time,
         .stdout_size = result.stdout.len,
         .stderr_size = stderr_size,
+        .stderr_text = stderr_text,
         .peak_rss_kb = peak_rss_kb,
+        .cpu_usage_percent = cpu_usage_percent,
         .success = exit_code == 0,
         .error_message = if (exit_code != 0) "Non-zero exit code" else null,
     };
     allocator.free(result.stdout);
     allocator.free(result.stderr);
     return command_result;
+}
+
+const MacTiming = struct {
+    cpu_usage_percent: ?f64,
+};
+
+fn parseLinuxCpuUsage(stderr: []const u8) ?f64 {
+    const marker_start = mem.lastIndexOf(u8, stderr, linux_cpu_marker) orelse return null;
+    const value_start = marker_start + linux_cpu_marker.len;
+    const value_end = mem.indexOfScalarPos(u8, stderr, value_start, '\n') orelse stderr.len;
+    const value = mem.trim(u8, stderr[value_start..value_end], " \t\r\n");
+    if (value.len < 2 or value[value.len - 1] != '%') return null;
+    const percent = fmt.parseFloat(f64, value[0 .. value.len - 1]) catch return null;
+    if (!std.math.isFinite(percent) or percent < 0) return null;
+    return percent;
+}
+
+fn findMacTiming(stderr: []const u8) ?MacTiming {
+    var lines = mem.splitScalar(u8, stderr, '\n');
+    var found: ?MacTiming = null;
+    while (lines.next()) |line| {
+        const real_label = mem.indexOf(u8, line, " real") orelse continue;
+        const user_label = mem.indexOf(u8, line, " user") orelse continue;
+        const sys_label = mem.indexOf(u8, line, " sys") orelse continue;
+        if (!(real_label < user_label and user_label < sys_label)) continue;
+
+        const real = parseMacTimeValue(line[0..real_label]);
+        const user = parseMacTimeValue(line[real_label + " real".len .. user_label]);
+        const system = parseMacTimeValue(line[user_label + " user".len .. sys_label]);
+        const cpu_usage_percent = if (real) |elapsed| blk: {
+            if (elapsed <= 0) break :blk null;
+            const user_time = user orelse break :blk null;
+            const system_time = system orelse break :blk null;
+            const percent = (user_time + system_time) / elapsed * 100.0;
+            if (!std.math.isFinite(percent)) break :blk null;
+            break :blk percent;
+        } else null;
+        found = .{ .cpu_usage_percent = cpu_usage_percent };
+    }
+    return found;
+}
+
+fn parseMacTimeValue(value: []const u8) ?f64 {
+    const number = mem.trim(u8, value, " \t\r\n");
+    const parsed = fmt.parseFloat(f64, number) catch return null;
+    if (!std.math.isFinite(parsed) or parsed < 0) return null;
+    return parsed;
+}
+
+fn linuxStderrSize(stderr: []const u8) usize {
+    const memory_start = mem.lastIndexOf(u8, stderr, "\n" ++ linux_memory_marker);
+    const cpu_start = mem.lastIndexOf(u8, stderr, "\n" ++ linux_cpu_marker);
+    const start = if (memory_start) |memory|
+        if (cpu_start) |cpu| @min(memory, cpu) else memory
+    else
+        cpu_start orelse return stderr.len;
+    return start;
+}
+
+fn commandStderrExcerpt(stderr: []const u8, macos: bool) []const u8 {
+    const output = if (macos) blk: {
+        var offset: usize = 0;
+        while (offset < stderr.len) {
+            const line_end = mem.indexOfScalarPos(u8, stderr, offset, '\n') orelse stderr.len;
+            if (mem.indexOf(u8, stderr[offset..line_end], " real") != null) break :blk stderr[0..offset];
+            offset = if (line_end < stderr.len) line_end + 1 else line_end;
+        }
+        break :blk stderr;
+    } else stderr[0..linuxStderrSize(stderr)];
+
+    if (output.len <= max_stderr_excerpt_bytes) return output;
+    var start = output.len - max_stderr_excerpt_bytes;
+    if (mem.indexOfScalarPos(u8, output, start, '\n')) |newline| start = newline + 1;
+    return output[start..];
+}
+
+fn resolveScriptsDir(allocator: mem.Allocator, requested_dir: ?[]const u8) ![]u8 {
+    if (requested_dir) |path| {
+        return (try validScriptsDirAlloc(allocator, path)) orelse error.ScriptsDirectoryNotFound;
+    }
+
+    const executable_dir = try process.executableDirPathAlloc(app_io, allocator);
+    defer allocator.free(executable_dir);
+    const executable_candidates = [_][]const u8{ "scripts", "../scripts", "../../scripts" };
+    for (executable_candidates) |relative_path| {
+        const candidate = try fs.path.join(allocator, &.{ executable_dir, relative_path });
+        defer allocator.free(candidate);
+        if (try validScriptsDirAlloc(allocator, candidate)) |resolved| return resolved;
+    }
+
+    const cwd = try process.currentPathAlloc(app_io, allocator);
+    defer allocator.free(cwd);
+    const cwd_candidate = try fs.path.join(allocator, &.{ cwd, "scripts" });
+    defer allocator.free(cwd_candidate);
+    return (try validScriptsDirAlloc(allocator, cwd_candidate)) orelse error.ScriptsDirectoryNotFound;
+}
+
+fn validScriptsDirAlloc(allocator: mem.Allocator, path: []const u8) !?[]u8 {
+    const script_path = try fs.path.join(allocator, &.{ path, "bex_lightcurve.py" });
+    defer allocator.free(script_path);
+    std.Io.Dir.cwd().access(app_io, script_path, .{}) catch return null;
+    const real_path = try std.Io.Dir.cwd().realPathFileAlloc(app_io, path, allocator);
+    defer allocator.free(real_path);
+    return try allocator.dupe(u8, real_path);
 }
 
 /// Download missing data files function and http requester
@@ -503,7 +652,11 @@ fn downloadFile(allocator: mem.Allocator, url: []const u8, dest_path: []const u8
         defer allocator.free(result.stdout);
         defer allocator.free(result.stderr);
 
-        if (!result.term.success()) {
+        const failed = switch (result.term) {
+            .exited => |code| code != 0,
+            else => true,
+        };
+        if (failed) {
             std.debug.print("Download failed. stderr: {s}\n", .{result.stderr});
             return error.DownloadFailed;
         }
@@ -517,7 +670,11 @@ fn runDownloadCommand(allocator: mem.Allocator, argv: []const []const u8) !void 
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
 
-    if (!result.term.success()) {
+    const failed = switch (result.term) {
+        .exited => |code| code != 0,
+        else => true,
+    };
+    if (failed) {
         return error.CommandFailed;
     }
 }
@@ -531,7 +688,9 @@ fn createDryRunResult(name: []const u8, command: []const u8) CommandResult {
         .duration_ns = 0,
         .stdout_size = 0,
         .stderr_size = 0,
+        .stderr_text = null,
         .peak_rss_kb = null,
+        .cpu_usage_percent = null,
         .success = true,
         .error_message = null,
     };
@@ -560,6 +719,7 @@ fn writeResults(
         \\
         \\Configuration:
         \\  Data Path:   {s}
+        \\  Scripts Dir: {s}
         \\
         \\================================================================================
         \\  INDIVIDUAL COMMAND RESULTS
@@ -567,6 +727,7 @@ fn writeResults(
         \\
     , .{
         config.data_path,
+        config.scripts_dir,
     });
 
     // Write individual results
@@ -608,8 +769,23 @@ fn writeResults(
             try writer.interface.print("  Peak Memory: unavailable\n", .{});
         }
 
+        if (result.cpu_usage_percent) |cpu| {
+            try writer.interface.print("  CPU Usage:   {d:.1}%\n", .{cpu});
+        } else {
+            try writer.interface.print("  CPU Usage:   unavailable\n", .{});
+        }
+
         if (result.error_message) |msg| {
             try writer.interface.print("  Error:       {s}\n", .{msg});
+        }
+        if (result.stderr_text) |stderr_text| {
+            try writer.interface.print("  Stderr:\n", .{});
+            var line_start: usize = 0;
+            while (line_start < stderr_text.len) {
+                const line_end = mem.indexOfScalarPos(u8, stderr_text, line_start, '\n') orelse stderr_text.len;
+                try writer.interface.print("    {s}\n", .{stderr_text[line_start..line_end]});
+                line_start = if (line_end < stderr_text.len) line_end + 1 else line_end;
+            }
         }
     }
 
@@ -720,6 +896,7 @@ fn generateReports(allocator: mem.Allocator, output_file: []const u8, results: [
                 .name = result.name,
                 .duration_ns = result.duration_ns,
                 .peak_rss_kb = result.peak_rss_kb,
+                .cpu_usage_percent = result.cpu_usage_percent,
                 .success = result.success,
             };
             index += 1;
@@ -769,8 +946,8 @@ test "command building all subtests" {
         allocator.free(commands);
     }
 
-    // 9 commands from binned_likelihood + 8 commands from bex_fermi = 17
-    try std.testing.expectEqual(@as(usize, 17), commands.len);
+    // 9 commands from binned_likelihood + 12 commands from bex_fermi = 21
+    try std.testing.expectEqual(@as(usize, 21), commands.len);
     for (commands[0..9]) |command| try std.testing.expectEqualStrings("binned_likelihood", command.subtest);
     for (commands[9..]) |command| try std.testing.expectEqualStrings("bex_fermi", command.subtest);
 }
@@ -802,7 +979,7 @@ test "command building bex_fermi only" {
         allocator.free(commands);
     }
 
-    try std.testing.expectEqual(@as(usize, 8), commands.len);
+    try std.testing.expectEqual(@as(usize, 12), commands.len);
 }
 
 test "subtest name matching" {
@@ -838,6 +1015,48 @@ test "config getDataPath" {
     const path2 = try config2.getDataPath(allocator, "test.fits");
     defer allocator.free(path2);
     try std.testing.expectEqualStrings("/data/fermi/test.fits", path2);
+}
+
+test "Linux CPU usage marker parsing" {
+    try std.testing.expectEqual(@as(?f64, 87.5), parseLinuxCpuUsage("command output\n" ++ linux_cpu_marker ++ "87.5%\n"));
+    try std.testing.expectEqual(@as(?f64, 250), parseLinuxCpuUsage(linux_cpu_marker ++ "250%"));
+    try std.testing.expectEqual(@as(?f64, null), parseLinuxCpuUsage(linux_cpu_marker ++ "bad%"));
+    try std.testing.expectEqual(@as(?f64, null), parseLinuxCpuUsage(linux_cpu_marker ++ "NaN%"));
+    try std.testing.expectEqual(@as(?f64, null), parseLinuxCpuUsage("no timing data"));
+}
+
+test "macOS CPU usage is derived from real user and system time" {
+    const timing = findMacTiming("0.40 real 0.60 user 0.20 sys\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?f64, 200), timing.cpu_usage_percent);
+
+    const zero_elapsed = findMacTiming("0.00 real 0.00 user 0.00 sys\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?f64, null), zero_elapsed.cpu_usage_percent);
+
+    const malformed = findMacTiming("bad real 0.10 user 0.10 sys\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?f64, null), malformed.cpu_usage_percent);
+    try std.testing.expectEqual(@as(?MacTiming, null), findMacTiming("time output without usage"));
+}
+
+test "Linux timing markers do not count as command stderr" {
+    const stderr = "command error\n\n" ++ linux_memory_marker ++ "1024\n" ++ linux_cpu_marker ++ "100%\n";
+    try std.testing.expectEqual("command error\n".len, linuxStderrSize(stderr));
+    const plain_stderr = "command error without markers";
+    try std.testing.expectEqual(plain_stderr.len, linuxStderrSize(plain_stderr));
+}
+
+test "command stderr excerpt trims timing data and is bounded" {
+    const linux_stderr = "first error\n\n" ++ linux_memory_marker ++ "1024\n" ++ linux_cpu_marker ++ "100%\n";
+    try std.testing.expectEqualStrings("first error\n", commandStderrExcerpt(linux_stderr, false));
+
+    const mac_stderr = "first error\n0.02 real 0.01 user 0.01 sys\nmaximum resident set size (kbytes): 1024\n";
+    try std.testing.expectEqualStrings("first error\n", commandStderrExcerpt(mac_stderr, true));
+
+    const long_stderr = try std.testing.allocator.alloc(u8, max_stderr_excerpt_bytes + 100);
+    defer std.testing.allocator.free(long_stderr);
+    @memset(long_stderr, 'x');
+    const excerpt = commandStderrExcerpt(long_stderr, false);
+    try std.testing.expectEqual(max_stderr_excerpt_bytes, excerpt.len);
+    try std.testing.expectEqualStrings(long_stderr[100..], excerpt);
 }
 
 test {
