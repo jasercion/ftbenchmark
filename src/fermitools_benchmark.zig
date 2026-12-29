@@ -409,23 +409,20 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
         std.Io.Dir.cwd().access(app_io, "/usr/bin/time", .{}) catch break :blk false;
         break :blk true;
     };
-    var conda_time_path: ?[]u8 = null;
-    defer if (conda_time_path) |path| allocator.free(path);
-    const time_path = if (system_time_available)
-        "/usr/bin/time"
-    else if (app_environ_map.get("CONDA_PREFIX")) |conda_prefix| blk: {
-        const path = fmt.allocPrint(allocator, "{s}/bin/time", .{conda_prefix}) catch break :blk "/usr/bin/time";
+    const conda_time_path = if (app_environ_map.get("CONDA_PREFIX")) |conda_prefix| blk: {
+        const path = fmt.allocPrint(allocator, "{s}/bin/time", .{conda_prefix}) catch break :blk null;
         std.Io.Dir.cwd().access(app_io, path, .{}) catch {
             allocator.free(path);
-            break :blk "/usr/bin/time";
+            break :blk null;
         };
-        conda_time_path = path;
         break :blk path;
-    } else "/usr/bin/time";
+    } else null;
+    defer if (conda_time_path) |path| allocator.free(path);
+    const use_conda_time = conda_time_path != null and (builtin.os.tag == .macos or !system_time_available);
+    const use_gnu_time = builtin.os.tag != .macos or use_conda_time;
+    const time_path = if (use_conda_time) conda_time_path.? else "/usr/bin/time";
 
-    const argv: []const []const u8 = if (builtin.os.tag == .macos)
-        &.{ time_path, "-l", "/bin/sh", "-c", command }
-    else
+    const argv: []const []const u8 = if (use_gnu_time)
         &.{
             time_path,
             "-f",
@@ -433,7 +430,9 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
             "/bin/sh",
             "-c",
             command,
-        };
+        }
+    else
+        &.{ time_path, "-l", "/bin/sh", "-c", command };
 
     const result = std.process.run(allocator, app_io, .{ .argv = argv }) catch |err| {
         const end_time: i128 = @intCast(std.Io.Clock.now(.awake, app_io).nanoseconds);
@@ -459,27 +458,23 @@ fn executeCommand(allocator: mem.Allocator, name: []const u8, command: []const u
         else => 255,
     };
 
-    const memory_marker = if (builtin.os.tag == .macos)
-        "maximum resident set size (kbytes):"
-    else
-        linux_memory_marker;
-    const marker_start = mem.lastIndexOf(u8, result.stderr, memory_marker);
-    const peak_rss_kb = if (marker_start) |start| blk: {
-        const value_start = start + memory_marker.len;
+    const marker_start = mem.lastIndexOf(u8, result.stderr, linux_memory_marker);
+    const peak_rss_kb = if (use_gnu_time) blk: {
+        const start = marker_start orelse break :blk null;
+        const value_start = start + linux_memory_marker.len;
         const value_end = mem.indexOfScalarPos(u8, result.stderr, value_start, '\n') orelse result.stderr.len;
         const value = mem.trim(u8, result.stderr[value_start..value_end], " \t\r\n");
         break :blk fmt.parseInt(u64, value, 10) catch null;
     } else null;
-    const mac_timing = if (builtin.os.tag == .macos) findMacTiming(result.stderr) else null;
-    const cpu_usage_percent = if (builtin.os.tag == .macos)
-        if (mac_timing) |timing| timing.cpu_usage_percent else null
+    const mac_timing = if (use_gnu_time) null else findMacTiming(result.stderr);
+    const cpu_usage_percent = if (use_gnu_time)
+        parseLinuxCpuUsage(result.stderr)
+    else if (mac_timing) |timing|
+        timing.cpu_usage_percent
     else
-        parseLinuxCpuUsage(result.stderr);
-    const stderr_size = if (builtin.os.tag == .macos)
-        result.stderr.len
-    else
-        linuxStderrSize(result.stderr);
-    const stderr_excerpt = commandStderrExcerpt(result.stderr, builtin.os.tag == .macos);
+        null;
+    const stderr_size = if (use_gnu_time) linuxStderrSize(result.stderr) else result.stderr.len;
+    const stderr_excerpt = commandStderrExcerpt(result.stderr, !use_gnu_time);
     const stderr_text = if (exit_code != 0 and stderr_excerpt.len > 0)
         allocator.dupe(u8, stderr_excerpt) catch null
     else
